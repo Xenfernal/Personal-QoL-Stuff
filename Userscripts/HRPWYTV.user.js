@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Hide Read Posts & Watched YouTube Videos
 // @namespace   https://github.com/Xenfernal
-// @version     1.1
+// @version     1.3
 // @icon        https://www.google.com/s2/favicons?sz=64&domain=youtube.com
 // @description Companion for "Mark Read Posts & Watched YouTube Videos" userscript: hide/unhide tiles marked as .watched or .read-post. Toggle via GM menu or Alt+H.
 // @author      Xen
@@ -87,8 +87,10 @@ html[${ATTR}="1"] ytd-sponsorships-post-renderer.read-post,
 html[${ATTR}="1"] ytd-sponsorships-posts-renderer.read-post,
 html[${ATTR}="1"] ytd-membership-post-renderer.read-post,
 
-/* Fallback: if main script marks something else with these classes, still hide it */
-html[${ATTR}="1"] ytd-app .watched,
+/* Fallback: if main script marks something else with these classes, still hide it.
+   Not a rich-grid shelf section: the main script marks one from its first video, and hiding it
+   would hide the shelf's unwatched videos too. Watched items in rich shelves are marked and hidden individually. */
+html[${ATTR}="1"] ytd-app .watched:not(ytd-rich-section-renderer),
 html[${ATTR}="1"] ytd-app .read-post {
   display: none !important;
 }
@@ -179,6 +181,10 @@ html[${ATTR}="1"] ytd-app .read-post {
     ev.stopImmediatePropagation();
     toggleEnabled();
   }, true);
+
+  GM_registerMenuCommand("Toggle: Hide marked items (Read/Watched)", toggleEnabled);
+  GM_registerMenuCommand("Status / Help (Hide Marked Companion)", showStatus);
+})();
 
   GM_registerMenuCommand("Toggle: Hide marked items (Read/Watched)", toggleEnabled);
   GM_registerMenuCommand("Status / Help (Hide Marked Companion)", showStatus);
