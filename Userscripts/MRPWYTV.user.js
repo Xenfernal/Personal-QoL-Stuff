@@ -1,9 +1,8 @@
 // ==UserScript==
 // @name        Mark Read Posts & Watched YouTube Videos
 // @namespace   https://github.com/Xenfernal
-// @version     1.2
+// @version     1.5
 // @icon        https://www.google.com/s2/favicons?sz=64&domain=youtube.com
-// @license     AGPL v3
 // @author      Xen
 // @description Add an indicator for Read Posts and Watched Videos on YouTube. Use GM menus to display history statistics, backup history, and restore/merge history. Based on the userscript by jcunews.
 // @match       https://www.youtube.com/*
@@ -35,6 +34,7 @@
 // @downloadURL https://github.com/Xenfernal/Personal-QoL-Stuff/raw/refs/heads/main/Userscripts/MRPWYTV.user.js
 // @updateURL   https://github.com/Xenfernal/Personal-QoL-Stuff/raw/refs/heads/main/Userscripts/MRPWYTV.user.js
 // @run-at      document-start
+// @license     MIT
 // ==/UserScript==
 
 /*
@@ -319,18 +319,18 @@
     function resolvePostIdForRenderer(pr) {
         if (!pr) return null;
 
-        var now = Date.now();
-        var cached = _mwyvPostIdCache.get(pr);
-        if (cached) {
-            if (cached.pid) return cached.pid;
-            if ((now - cached.t) < _mwyvPostIdNegTtlMs) return null;
-        }
-
+        // YouTube reuses post renderers for other posts after SPA navigation, so the permalink is read
+        // on every pass. Only failed data lookups are cached (briefly), to limit repeated deep scans.
         var pid = null, link;
         if ((link = pr.querySelector(postLinkSelector)) && link.href) pid = getPostId(link.href);
-        if (!pid) pid = getPostIdFromDataHost(pr);
+        if (pid) return pid;
 
-        _mwyvPostIdCache.set(pr, { pid: pid || null, t: now });
+        var now = Date.now();
+        var cached = _mwyvPostIdCache.get(pr);
+        if (cached && (now - cached.t) < _mwyvPostIdNegTtlMs) return null;
+
+        pid = getPostIdFromDataHost(pr);
+        if (!pid) _mwyvPostIdCache.set(pr, { t: now });
         return pid;
     }
 
@@ -353,54 +353,64 @@
         processPostItems(postRendererSelector);
     }
 
-    function processAllVideoItems() {
-        processVideoItems(`.yt-uix-shelfslider-list>.yt-shelf-grid-item`);
-        processVideoItems(`
+    // All item layouts are matched by one selector list, so each pass traverses the document once
+    // instead of once per layout (a selector list matches exactly the union of its parts).
+    // Every entry must be valid in all supported browsers: one invalid selector fails the whole query.
+    // Rich-grid shelf sections are not items: their videos are marked individually, and marking the
+    // section from its first video would mark the whole shelf.
+    var videoItemSelector = [
+        `.yt-uix-shelfslider-list>.yt-shelf-grid-item`,
+        `
 #contents.ytd-rich-grid-renderer>ytd-rich-item-renderer,
 #contents.ytd-rich-shelf-renderer ytd-rich-item-renderer.ytd-rich-shelf-renderer,
-#contents.ytd-rich-grid-renderer>ytd-rich-grid-row ytd-rich-grid-media`);
-        processVideoItems(`.multirow-shelf>.shelf-content>.yt-shelf-grid-item`);
-        processVideoItems(`ytd-section-list-renderer[page-subtype="history"] .ytd-item-section-renderer>ytd-video-renderer`);
-        processVideoItems('yt-lockup-view-model');
-        processVideoItems('.yt-lockup-view-model');
-        processVideoItems(`
+#contents.ytd-rich-grid-renderer>ytd-rich-grid-row ytd-rich-grid-media`,
+        `.multirow-shelf>.shelf-content>.yt-shelf-grid-item`,
+        `ytd-section-list-renderer[page-subtype="history"] .ytd-item-section-renderer>ytd-video-renderer`,
+        'yt-lockup-view-model',
+        '.yt-lockup-view-model',
+        `
 #contents>.ytd-item-section-renderer>.ytd-newspaper-renderer,
-#items>.yt-horizontal-list-renderer`);
-        processVideoItems(`
+#items>.yt-horizontal-list-renderer`,
+        `
 #contents>.ytd-channel-featured-content-renderer,
-#contents>.ytd-shelf-renderer>#grid-container>.ytd-expanded-shelf-contents-renderer`);
-        processVideoItems(`
+#contents>.ytd-shelf-renderer>#grid-container>.ytd-expanded-shelf-contents-renderer`,
+        `
 .yt-uix-slider-list>.featured-content-item,
 .channels-browse-content-grid>.channels-content-item,
 #items>.ytd-grid-renderer,
-#contents>.ytd-rich-grid-renderer`);
-        processVideoItems(`ytd-rich-item-renderer ytd-rich-grid-slim-media`);
+#contents>.ytd-rich-grid-renderer:not(ytd-rich-section-renderer)`,
+        `ytd-rich-item-renderer ytd-rich-grid-slim-media`,
 
-        processVideoItems(`.expanded-shelf>.expanded-shelf-content-list>.expanded-shelf-content-item-wrapper`);
-        processVideoItems(`ytd-playlist-video-list-renderer ytd-playlist-video-renderer`);
-        processVideoItems(`ytd-playlist-video-renderer`);
-        processVideoItems(`ytd-playlist-video-list-renderer .yt-lockup-view-model`);
+        `.expanded-shelf>.expanded-shelf-content-list>.expanded-shelf-content-item-wrapper`,
+        `ytd-playlist-video-list-renderer ytd-playlist-video-renderer`,
+        `ytd-playlist-video-renderer`,
+        `ytd-playlist-video-list-renderer .yt-lockup-view-model`,
 
-        processVideoItems(`
+        `
 .pl-video-list .pl-video-table .pl-video,
-ytd-playlist-panel-video-renderer`);
-        if (/^\/(?:(?:c|channel|user)\/)?[^/]+\/search/.test(location.pathname)) {
-            processVideoItems(`.ytd-browse #contents>.ytd-item-section-renderer`);
-        }
-        processVideoItems(`
+ytd-playlist-panel-video-renderer`,
+        `
 #results>.section-list .item-section>li,
-#browse-items-primary>.browse-list-item-container`);
-        processVideoItems(`
+#browse-items-primary>.browse-list-item-container`,
+        `
 .ytd-search #contents>ytd-video-renderer,
 .ytd-search #contents>ytd-playlist-renderer,
-.ytd-search #items>ytd-video-renderer`);
-        processVideoItems(`
+.ytd-search #items>ytd-video-renderer`,
+        `
 .watch-sidebar-body>.video-list>.video-list-item,
-.playlist-videos-container>.playlist-videos-list>li`);
-        processVideoItems(`
+.playlist-videos-container>.playlist-videos-list>li`,
+        `
 .ytd-compact-video-renderer,
 .ytd-compact-radio-renderer,
-ytd-watch-next-secondary-results-renderer .yt-lockup-view-model-wiz`);
+ytd-watch-next-secondary-results-renderer .yt-lockup-view-model-wiz`
+    ].join(",");
+
+    function processAllVideoItems() {
+        var selector = videoItemSelector;
+        if (/^\/(?:(?:c|channel|user)\/)?[^/]+\/search/.test(location.pathname)) {
+            selector += `,.ytd-browse #contents>.ytd-item-section-renderer`;
+        }
+        processVideoItems(selector);
     }
 
     function addHistory(vid, time, noSave, i) {
@@ -459,17 +469,20 @@ ytd-watch-next-secondary-results-renderer .yt-lockup-view-model-wiz`);
         try {
             s = JSON.parse(s);
 
-            if (Array.isArray(s) && (!s.length || ((typeof s[0] === 'object') && s[0].titleUrl && s[0].time))) {
+            // Any entry may lack titleUrl (e.g. "Watched a video that has been removed"), including the newest
+            if (Array.isArray(s) && (!s.length || s.some((o) => o && (typeof o === 'object') && o.titleUrl && o.time))) {
                 a = s;
                 s = { entries: {}, index: [] };
                 a.forEach((o, m, t) => {
-                    if (o.titleUrl && (m = o.titleUrl.match(xu))) {
+                    if (o && o.titleUrl && (m = o.titleUrl.match(xu))) {
                         if (isNaN((t = new Date(o.time).getTime()))) t = Date.now();
-                        s.entries[m[1] || m[2] || m[3]] = t;
-                        s.index.push(m[1] || m[2] || m[3]);
+                        m = m[1] || m[2] || m[3];
+                        // Takeout lists every view of a re-watched video; keep the most recent one
+                        if (!(s.entries[m] >= t)) s.entries[m] = t;
                     }
                 });
-                s.index.reverse();
+                a = Object.keys(s.entries);
+                s.index = a.map((k) => [k, s.entries[k]]).sort((x, y) => x[1] - y[1]).map((v) => v[0]);
                 return s;
             } else return null;
         } catch (a) { return null; }
@@ -541,7 +554,7 @@ ytd-watch-next-secondary-results-renderer .yt-lockup-view-model-wiz`);
             changed = false;
             while (watchedVideos.index.length) {
                 if ((now - watchedVideos.entries[watchedVideos.index[0]]) / ageMultiplier > maxWatchedVideoAge) {
-                    delHistory(0, false);
+                    delHistory(0, true);
                     changed = true;
                 } else break;
             }
@@ -552,7 +565,7 @@ ytd-watch-next-secondary-results-renderer .yt-lockup-view-model-wiz`);
             changed = false;
             while (readPosts.index.length) {
                 if ((now - readPosts.entries[readPosts.index[0]]) / ageMultiplier > maxReadPostAge) {
-                    delReadHistory(0, false);
+                    delReadHistory(0, true);
                     changed = true;
                 } else break;
             }
@@ -577,6 +590,7 @@ ytd-watch-next-secondary-results-renderer .yt-lockup-view-model-wiz`);
                 }
             }
             if (i) {
+                getHistory(); // another tab may have saved since this tab last processed
                 var idx = watchedVideos.index.indexOf(i);
                 if (idx >= 0) delHistory(idx); else addHistory(i, Date.now());
                 processAllVideoItems();
@@ -594,7 +608,7 @@ ytd-watch-next-secondary-results-renderer .yt-lockup-view-model-wiz`);
         var pr = findPostRendererFromTarget(ele);
         if (!pr) return false;
 
-        if (!readPosts) getReadHistory();
+        getReadHistory(); // another tab may have saved since this tab last processed
 
         var pid = resolvePostIdForRenderer(pr);
 
@@ -925,7 +939,7 @@ History data size: ${s.bytes} bytes`;
   <div id="mwyvrht_ujs">Mark Watched YouTube Videos</div>
   Please select a file to restore history data from.
   <div id="mwyvrhmc_ujs"><label><input id="mwyvrhm_ujs" type="checkbox" checked /> Merge history data instead of replace.</label></div>
-  <input id="mwyvrhi_ujs" type="file" multiple />
+  <input id="mwyvrhi_ujs" type="file" />
 </div>`);
         a.onclick = (e) => { if (e.target === a) a.remove(); };
         (b = a.querySelector("#mwyvrhi_ujs")).onchange = (r) => {
