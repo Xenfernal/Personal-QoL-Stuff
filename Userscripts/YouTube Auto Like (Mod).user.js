@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Auto Like (Mod)
 // @namespace    https://github.com/Xenfernal
-// @version      1.1
+// @version      1.5
 // @description  Automatically likes a video or livestream on YouTube (SPA navigation supported). This is a modified script by Yukiteru found on GreasyFork.
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=youtube.com
 // @match        https://www.youtube.com/*
@@ -33,7 +33,9 @@ function printLog(message) {
 const config_desc = {
   ratio: {
     name: "Like after percentage",
-    processor: "int_range-1-100",
+    processor: "int",
+    min: 1,
+    max: 100,
     value: 50,
   },
   livestream: {
@@ -60,6 +62,8 @@ let reinitPending = false;
 let reinitReason = "";
 let setupQueued = false;
 let skipLogged = false;
+const likeButtonVideoIds = new WeakMap();
+const clickedLikeButtons = new WeakSet();
 
 function detachVideoListener() {
   if (currentVideo) {
@@ -93,9 +97,28 @@ function getVideo() {
   );
 }
 
+// On SPA navigation YouTube updates the player before the watch metadata (like/subscribe buttons),
+// so only act once the metadata belongs to the video in the URL.
+function isWatchDataStale(likeButton) {
+  const expected = new URLSearchParams(location.search).get("v");
+  const shown = document.querySelector("ytd-watch-flexy")?.getAttribute("video-id");
+  if (!!expected && !!shown && expected !== shown) return true;
+
+  // YouTube renders a new like button for each video, sometimes a frame after the video id changes,
+  // so never use a like button that was already seen for a different video
+  if (expected && likeButton) {
+    const seenFor = likeButtonVideoIds.get(likeButton);
+    if (seenFor && seenFor !== expected) return true;
+    likeButtonVideoIds.set(likeButton, expected);
+  }
+  return false;
+}
+
 function isLiked(btn = null) {
   if (!btn || !btn.isConnected) btn = getLikeButton();
-  return !!btn && btn.getAttribute("aria-pressed") === "true";
+  // A button we already clicked counts as liked even before YouTube updates aria-pressed,
+  // so a back-to-back setup can never click it a second time and remove the like
+  return !!btn && (btn.getAttribute("aria-pressed") === "true" || clickedLikeButtons.has(btn));
 }
 
 function isSubscribed() {
@@ -138,9 +161,12 @@ function like() {
     return;
   }
 
+  if (isWatchDataStale(likeButton)) return;
+
   if (isLiked(likeButton)) {
     printLog("Already liked. Skipping click.");
   } else {
+    clickedLikeButtons.add(likeButton);
     likeButton.click();
     printLog("Video liked automatically.");
   }
@@ -157,7 +183,9 @@ function listener() {
   if (!Number.isFinite(dur) || dur <= 0) return;
 
   const percentage = config.get('ratio') / 100;
-  if (video.currentTime / dur > percentage && shouldLike()) {
+  if (video.currentTime / dur >= percentage && shouldLike()) {
+    // Livestreams report a finite duration, so honour the livestream setting here too
+    if (!config.get("livestream") && isLivestream()) return;
     like();
   }
 }
@@ -167,6 +195,7 @@ function trySetup() {
   const video = getVideo();
 
   if (!likeButton) return false;
+  if (isWatchDataStale(likeButton)) return false;
 
   // If already liked, no need to add listeners
   if (isLiked(likeButton)) {
