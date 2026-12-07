@@ -3,26 +3,36 @@
 // @description Automatically lurk on Twitch channels you prefer to follow. Based on Twitching Lurkist userscript by Xspeed.
 // @author      Xen
 // @namespace   https://github.com/Xenfernal
-// @version     2.1
+// @version     3.0
 // @icon        https://static.twitchcdn.net/assets/favicon-32-e29e246c157142c94346.png
 // @match       *://www.twitch.tv/*
 // @grant       GM.getValue
 // @grant       GM.setValue
 // @grant       GM.xmlHttpRequest
 // @grant       unsafeWindow
+// @noframes
 // @connect     gql.twitch.tv
-// @license     MIT
 // @homepageURL https://github.com/Xenfernal/Personal-QoL-Stuff/tree/main/Userscripts
 // @downloadURL https://github.com/Xenfernal/Personal-QoL-Stuff/raw/refs/heads/main/Userscripts/TWL.user.js
 // @updateURL   https://github.com/Xenfernal/Personal-QoL-Stuff/raw/refs/heads/main/Userscripts/TWL.user.js
 // @run-at      document-start
-// @noframes
+// @license     MIT
 // ==/UserScript==
 
 'use strict';
 
 const activationPath = '/directory/following/autolurk';
-const MAX_FRAMES = 5; // hard cap on simultaneously open iframes
+const MAX_FRAMES = 5;
+const ACQUISITION_IFRAME_LIMIT = 2;
+const ACQUISITION_DURATION_MS = 6 * 60 * 1000;
+const FINAL_REOPEN_STAGGER_MS = 30000;
+const STEADY_RECOVERY_COOLDOWN_MS = 5 * 60 * 1000;
+const CHANNEL_NAME_RE = /^[a-z0-9_]{1,25}$/;
+const NON_CHANNEL_ROOTS = new Set([
+  'directory', 'videos', 'settings', 'downloads', 'jobs', 'p', 'popout',
+  'inventory', 'subscriptions', 'turbo', 'wallet', 'moderator',
+  'creator-dashboard', 'dashboard', 'u', 'login', 'signup'
+]);
 const THEATRE_BTN_SEL = [
   'button[data-a-target="player-theatre-mode-button"]',
   'button[aria-label*="Theatre Mode"]',
@@ -30,6 +40,8 @@ const THEATRE_BTN_SEL = [
   'button[aria-label*="Exit Theatre Mode"]',
   'button[aria-label*="Exit Theater Mode"]'
 ].join(',');
+const ROUTE_CHANGE_EVENT = 'xen:twitch-route-change';
+const ROUTE_BUS_KEY = '__xen_twitch_route_bus_v1';
 
 const SCRIPT_NAME = (GM && GM.info && GM.info.script && GM.info.script.name) || 'Twitch Lurker';
 
@@ -48,21 +60,53 @@ const STREAMS_ID = 'tl-streams';
 const STYLE_ID = 'tl-style';
 const HIDE_STYLE_ID = 'tl-hide-twitch';
 
-let refreshJob = -1;
-let detectJob = -1;
+const DETECT_SOON_MIN_MS = 3000;
+const OPENING_TTL_MS = 45000;
+const REOPEN_COOLDOWN_MS = 30000;
+const RAID_REOPEN_COOLDOWN_MS = 120000;
+const THEATRE_SYNC_INTERVAL_MS = 1500;
 
-let fetchOpts = {}; // { url, opts:{ method, headers, body }, anonymous:boolean, _anonLastFlip:number, capturedAt:number, _forceCaptureUntil:number }
+let refreshJob = -1;
+let detectTimer = null;
+let detectIntervalMs = 10000;
+let consecutiveErrors = 0;
+
+let fetchOpts = {};
 let streamFrames = [];
 let detectBusy = false;
+let detectionEpoch = 0;
+let detectSoonAfterBusy = false;
+let detectTimerDueAt = 0;
+let openingPaths = new Map();
+let reopenCooldowns = new Map();
+let lurkCycle = {
+  mode: 'idle', generation: 0, selectedPaths: [], queue: [], channelStates: new Map(),
+  latestLivePaths: [], latestLiveSet: new Set(), latestDetectedLiveCount: null, latestLiveCoverage: null,
+  settingsDirty: false, finaliseTimer: 0, openingTimer: 0, batchTimer: 0,
+  batchCooldownTimer: 0, clockTimer: 0, batch: null, specialCompanionHandoff: null, manualExclusions: new Set(),
+  cycleCompleted: false, awaitingResumeSnapshot: false, lastTimerBeat: null,
+  lastFinalOpenAt: null, finalRetainedPaths: [],
+  steadyRecoveryTimer: 0, priorityObservationCounter: 0, priorityLastObservation: 0,
+  priorityObservations: new Map(), priorityPendingPaths: new Set(),
+  cleanupTimer: 0, cleanupToken: 0, lastAutomaticClosureAt: null, restartAfterObservationId: 0
+};
 
 let tabInjectTimer = 0;
 let tabsObserver = null;
 let tabsObservedRoot = null;
 let tabsWatchdogJob = -1;
 
-let popHookInstalled = false;
+let routeHookInstalled = false;
 let routeWatchdogJob = -1;
 let lastPathname = location.pathname;
+
+let activationEpoch = 0;
+let activationActive = false;
+let activationInFlight = null;
+let activationRetryTimer = 0;
+let activationReady = false;
+let captureWaitTimer = 0;
+let captureUnavailable = false;
 
 let overlayRoot = null;
 let streamsHostEl = null;
@@ -72,13 +116,47 @@ let streamsHostEl = null;
    ========================= */
 const CAPTURE_TTL_MS = 60 * 60 * 1000;
 const CAPTURE_REARM_MS = 2 * 60 * 1000;
-const HOST_FALLBACK_COOLDOWN_MS = 30 * 1000;
 
 let pendingTabInjectContainer = null;
 let cachedTabsContainer = null;
 let detectFailStreak = 0;
 
-// ---- Preferences (single source of truth) ----
+// ---- Debug mode ----
+function isDebugEnabled() {
+  try {
+    return localStorage.getItem('tl_debug') === 'true';
+  } catch {
+    return false;
+  }
+}
+
+// Diagnostic styling is deliberately console-only; all timestamps/categories
+// remain plain text when a browser strips DevTools CSS during export.
+const DEBUG_STYLES = Object.freeze({
+  lifecycle: 'color:#3B82F6;font-weight:bold',
+  success: 'color:#22C55E;font-weight:bold',
+  warning: 'color:#F59E0B;font-weight:bold',
+  error: 'color:#EF4444;font-weight:bold',
+  info: 'color:#94A3B8'
+});
+function diagnosticNowMs() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now() : Date.now();
+}
+function log(txt, category = 'info') {
+  if (!isDebugEnabled()) return;
+  const type = Object.prototype.hasOwnProperty.call(DEBUG_STYLES, category) ? category : 'info';
+  const stamp = new Date(Date.now()).toISOString();
+  // Keep message as a separate argument so Twitch-supplied %s/%c tokens
+  // cannot be interpreted as formatting directives by the browser console.
+  console.log(`%c[${stamp}] [${SCRIPT_NAME}] [${type.toUpperCase()}]`, DEBUG_STYLES[type], txt);
+}
+let diagnosticCleanupStartedAt = null;
+let diagnosticLastClosureAt = null;
+let diagnosticSnapshotWaitStartedAt = null;
+let diagnosticCycleStartedAt = null;
+
+// ---- Preferences ----
 const DEFAULTS = {
   autoCinema: true,
   autoClose: true,
@@ -87,13 +165,14 @@ const DEFAULTS = {
   frameScale: 1,
   lowLatDisable: true,
   whitelist: [],
-  panelAutoOpen: false
+  panelAutoOpen: false,
+  priorityChannels: []
 };
 
 let prefs = { ...DEFAULTS };
 let whitelistSet = new Set();
 
-async function loadPrefs() {
+async function loadPrefs(sessionToken) {
   const results = await Promise.all([
     GM.getValue('autoCinema', DEFAULTS.autoCinema),
     GM.getValue('autoClose', DEFAULTS.autoClose),
@@ -102,41 +181,40 @@ async function loadPrefs() {
     GM.getValue('frameScale', DEFAULTS.frameScale),
     GM.getValue('lowLatDisable', DEFAULTS.lowLatDisable),
     GM.getValue('whitelist', DEFAULTS.whitelist.join(',')),
-    GM.getValue('panelAutoOpen', DEFAULTS.panelAutoOpen)
+    GM.getValue('panelAutoOpen', DEFAULTS.panelAutoOpen),
+    GM.getValue('priorityChannels', DEFAULTS.priorityChannels.join(','))
   ]);
 
-  const [
-    autoCinema,
-    autoClose,
-    autoRefresh,
-    detectPause,
-    frameScale,
-    lowLatDisable,
-    whitelistCsv,
-    panelAutoOpen
-  ] = results;
+  if (sessionToken !== undefined && (sessionToken !== activationEpoch || !isActivationPath())) return false;
+  const [autoCinema, autoClose, autoRefresh, detectPause, frameScale, lowLatDisable, whitelistCsv, panelAutoOpen, priorityCsv] = results;
 
-  const wlArr = String(whitelistCsv).split(',').map(s => s.trim()).filter(Boolean);
+  const rawWhitelist = String(whitelistCsv).split(',');
+  const rawPriority = String(priorityCsv).split(',');
+  const wlArr = normalizeChannelList(rawWhitelist);
+  const priorityArr = normalizeChannelList(rawPriority);
 
-  prefs = {
-    autoCinema,
-    autoClose,
-    autoRefresh,
-    detectPause,
-    frameScale,
-    lowLatDisable,
-    whitelist: wlArr,
-    panelAutoOpen
-  };
+  prefs = { autoCinema, autoClose, autoRefresh, detectPause, frameScale, lowLatDisable, whitelist: wlArr, panelAutoOpen, priorityChannels: priorityArr };
 
-  whitelistSet = new Set(wlArr);
+  let whitelistChanged = wlArr.join(',') !== rawWhitelist.map(s => String(s).trim().toLowerCase()).filter(Boolean).join(',');
+  const priorityChanged = priorityArr.join(',') !== rawPriority.map(s => String(s).trim().toLowerCase()).filter(Boolean).join(',');
+  for (const p of prefs.priorityChannels) {
+    if (!wlArr.includes(p)) {
+      prefs.whitelist.push(p);
+      whitelistChanged = true;
+    }
+  }
+  if (whitelistChanged) {
+    await GM.setValue('whitelist', prefs.whitelist.join(','));
+  }
+  if (priorityChanged) {
+    await GM.setValue('priorityChannels', prefs.priorityChannels.join(','));
+  }
+
+  whitelistSet = new Set(prefs.whitelist);
+  return true;
 }
 
 // ---- Utilities ----
-function log(txt) {
-  console.log(`[${SCRIPT_NAME}] ${txt}`);
-}
-
 function safeRemoveNode(node) {
   try {
     if (!node) return;
@@ -145,9 +223,7 @@ function safeRemoveNode(node) {
       return;
     }
     if (node.parentElement) node.parentElement.removeChild(node);
-  } catch {
-    /* noop */
-  }
+  } catch { /* noop */ }
 }
 
 function safeFrameDoc(sf) {
@@ -158,17 +234,1270 @@ function safeFrameDoc(sf) {
   }
 }
 
-function tryGetPathLower(doc) {
+function normalizeChannelName(value) {
   try {
-    const p = doc?.location?.pathname;
-    return (typeof p === 'string') ? p.toLowerCase() : '';
+    let s = String(value || '').trim().toLowerCase();
+    s = s.replace(/^https?:\/\/(?:www\.)?twitch\.tv\//, '');
+    s = s.replace(/^\/+/, '');
+    s = s.split(/[/?#]/)[0].trim();
+    if (!CHANNEL_NAME_RE.test(s)) return '';
+    if (NON_CHANNEL_ROOTS.has(s)) return '';
+    return s;
   } catch {
     return '';
   }
 }
 
-function getFramePathLower(sf) {
-  return tryGetPathLower(safeFrameDoc(sf));
+function normalizeChannelList(values) {
+  const out = [];
+  const seen = new Set();
+  for (const value of values || []) {
+    const name = normalizeChannelName(value);
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    out.push(name);
+  }
+  return out;
+}
+
+function channelPathFromName(value) {
+  const name = normalizeChannelName(value);
+  return name ? `/${name}` : '';
+}
+
+function channelNameFromPath(path) {
+  return normalizeChannelName(path);
+}
+
+function channelPathFromLocation(urlLike) {
+  try {
+    const u = new URL(String(urlLike || ''), location.origin);
+    if (u.protocol && !/^https?:$/.test(u.protocol)) return '';
+    const seg = (u.pathname || '').split('/').filter(Boolean)[0] || '';
+    const name = normalizeChannelName(seg);
+    return name ? `/${name}` : '';
+  } catch {
+    return '';
+  }
+}
+
+function getFrameChannelPath(sf) {
+  const doc = safeFrameDoc(sf);
+  try {
+    return channelPathFromLocation(doc?.location?.href || '');
+  } catch {
+    return '';
+  }
+}
+
+function getFrameAssignedPath(sf) {
+  if (!sf) return '';
+  const assigned = channelPathFromName(sf.assignedPath);
+  if (assigned) {
+    sf.assignedPath = assigned;
+    return assigned;
+  }
+  const current = getFrameChannelPath(sf);
+  if (current) {
+    sf.assignedPath = current;
+  }
+  return current;
+}
+
+function getFrameCurrentPath(sf) {
+  if (!sf) return '';
+  const current = getFrameChannelPath(sf);
+  if (current) sf.currentPath = current;
+  return current || sf.currentPath || '';
+}
+
+function markPathOpening(path) {
+  const p = channelPathFromName(path);
+  if (p) openingPaths.set(p, nowMs() + OPENING_TTL_MS);
+}
+
+function clearPathOpening(path) {
+  const p = channelPathFromName(path);
+  if (p) openingPaths.delete(p);
+}
+
+function clearPathCooldown(path) {
+  const p = channelPathFromName(path);
+  if (p) reopenCooldowns.delete(p);
+}
+
+function isPathOpening(path) {
+  const p = channelPathFromName(path);
+  if (!p) return false;
+  const until = Number(openingPaths.get(p) || 0);
+  if (until > nowMs()) return true;
+  openingPaths.delete(p);
+  return false;
+}
+
+function markReopenCooldown(path, ms = REOPEN_COOLDOWN_MS) {
+  const p = channelPathFromName(path);
+  if (!p) return;
+  const until = nowMs() + Math.max(0, Number(ms) || 0);
+  reopenCooldowns.set(p, Math.max(Number(reopenCooldowns.get(p) || 0), until));
+}
+
+function isPathCoolingDown(path) {
+  const p = channelPathFromName(path);
+  if (!p) return false;
+  const until = Number(reopenCooldowns.get(p) || 0);
+  if (until > nowMs()) return true;
+  reopenCooldowns.delete(p);
+  return false;
+}
+
+function clearExpiredPathState(liveSet) {
+  const now = nowMs();
+  for (const [path, until] of [...openingPaths]) {
+    if (until <= now || (liveSet && !liveSet.has(path))) openingPaths.delete(path);
+  }
+  for (const [path, until] of [...reopenCooldowns]) {
+    if (until <= now || (liveSet && !liveSet.has(path))) reopenCooldowns.delete(path);
+  }
+}
+
+// ---- Acquisition cycle scheduler ----
+function getPriorityRank(path) {
+  const name = channelNameFromPath(path);
+  const rank = prefs.priorityChannels.indexOf(name);
+  return rank === -1 ? null : rank;
+}
+
+function buildLiveWhitelistPaths(itemsSet) {
+  const whitelistPaths = [];
+  const seen = new Set();
+
+  for (const name of prefs.whitelist) {
+    const path = channelPathFromName(name);
+    if (!path || seen.has(path) || !itemsSet.has(path) || isSessionExcluded(path)) continue;
+    seen.add(path);
+    whitelistPaths.push(path);
+  }
+
+  const priorityPaths = [];
+  const prioritySet = new Set();
+  for (const name of prefs.priorityChannels) {
+    const path = channelPathFromName(name);
+    if (!path || prioritySet.has(path) || !seen.has(path)) continue;
+    prioritySet.add(path);
+    priorityPaths.push(path);
+  }
+
+  return priorityPaths.concat(whitelistPaths.filter(path => !prioritySet.has(path)));
+}
+
+function orderEligiblePaths(paths) {
+  const order = new Map(prefs.whitelist.map((n,i) => ['/' + n,i]));
+  const rank = new Map(prefs.priorityChannels.map((n,i) => ['/' + n,i]));
+  return [...new Set(paths)].filter(p => !isSessionExcluded(p) && whitelistSet.has(channelNameFromPath(p)))
+    .sort((a,b) => {
+      const aPriority = rank.has(a), bPriority = rank.has(b);
+      if (aPriority !== bPriority) return aPriority ? -1 : 1;
+      return aPriority ? rank.get(a) - rank.get(b) : (order.get(a) ?? 10000) - (order.get(b) ?? 10000);
+    });
+}
+
+function buildSelectedSet(liveWhitelistPaths) {
+  return Array.from(liveWhitelistPaths || []).filter(p => !isSessionExcluded(p)).slice(0, MAX_FRAMES);
+}
+
+function isSessionExcluded(path) {
+  return !!lurkCycle.manualExclusions?.has(channelPathFromName(path));
+}
+
+function createChannelCycleState(path) {
+  return {
+    path, name: channelNameFromPath(path), state: 'pending', selected: true,
+    acquisitionStartedAt: null, completedAt: null,
+    timerId: 0, frame: null, lastKnownLive: true, skipReason: null,
+    attemptCount: 0, progressMs: 0,
+    validity: 'indeterminate', observedLoad: false, steadyRetryAfter: null
+  };
+}
+
+function clearChannelAcquisitionTimer(state) {
+  if (state?.timerId) clearTimeout(state.timerId);
+  if (state) state.timerId = 0;
+}
+function clearAllAcquisitionTimers() {
+  for (const s of lurkCycle.channelStates.values()) clearChannelAcquisitionTimer(s);
+}
+function clearFinaliseTimer() {
+  if (lurkCycle.finaliseTimer) clearTimeout(lurkCycle.finaliseTimer);
+  lurkCycle.finaliseTimer = 0;
+}
+function clearSteadyRecoveryTimer() {
+  if (lurkCycle.steadyRecoveryTimer) clearTimeout(lurkCycle.steadyRecoveryTimer);
+  lurkCycle.steadyRecoveryTimer = 0;
+}
+function clearBatchTimers() {
+  for (const id of [lurkCycle.openingTimer, lurkCycle.batchTimer, lurkCycle.batchCooldownTimer, lurkCycle.clockTimer]) {
+    if (id) clearTimeout(id);
+  }
+  lurkCycle.openingTimer = 0;
+  lurkCycle.batchTimer = 0;
+  lurkCycle.batchCooldownTimer = 0;
+  lurkCycle.clockTimer = 0;
+}
+function logSchedulerState(event, extra = '') {
+  if (!isDebugEnabled()) return;
+  const category = event === 'Window finished' ?
+    (extra.includes('result=completed') ? 'success' : 'warning') :
+    (event === 'Entering steady mode' || event.startsWith('Controlled cleanup complete')
+      ? 'success' : 'lifecycle');
+  log(`${event} | mode=${lurkCycle.mode} generation=${lurkCycle.generation}`
+    + ` selected=${JSON.stringify(lurkCycle.selectedPaths)}`
+    + ` open=${JSON.stringify(streamFrames.map(getFrameAssignedPath))} ${extra}`, category);
+}
+function resetLurkCycle() {
+  if (lurkCycle.cleanupTimer) clearTimeout(lurkCycle.cleanupTimer);
+  clearAllAcquisitionTimers();
+  clearBatchTimers();
+  clearFinaliseTimer();
+  clearSteadyRecoveryTimer();
+  diagnosticCleanupStartedAt = null;
+  diagnosticLastClosureAt = null;
+  diagnosticSnapshotWaitStartedAt = null;
+  diagnosticCycleStartedAt = null;
+  lurkCycle = {
+    mode: 'idle', generation: lurkCycle.generation + 1, selectedPaths: [], queue: [],
+    channelStates: new Map(), latestLivePaths: [], latestLiveSet: new Set(),
+    latestDetectedLiveCount: null, latestLiveCoverage: null, settingsDirty: false, finaliseTimer: 0,
+    openingTimer: 0, batchTimer: 0, batchCooldownTimer: 0, clockTimer: 0,
+    batch: null, specialCompanionHandoff: null, manualExclusions: new Set(), cycleCompleted: false,
+    awaitingResumeSnapshot: false, lastTimerBeat: null,
+    lastFinalOpenAt: null, finalRetainedPaths: [],
+    steadyRecoveryTimer: 0, priorityObservationCounter: 0, priorityLastObservation: 0,
+    priorityObservations: new Map(), priorityPendingPaths: new Set(),
+    cleanupTimer: 0, cleanupToken: 0, lastAutomaticClosureAt: null, restartAfterObservationId: 0
+  };
+}
+function findStreamFrameByPath(path) {
+  const wanted = channelPathFromName(path);
+  return wanted ? streamFrames.find(sf => getFrameAssignedPath(sf) === wanted) || null : null;
+}
+function orderSelectedPaths(paths) {
+  return orderEligiblePaths(paths);
+}
+function rebuildAcquisitionQueue() {
+  lurkCycle.selectedPaths = orderSelectedPaths(lurkCycle.selectedPaths);
+  lurkCycle.queue = lurkCycle.selectedPaths.filter(path => {
+    const state = lurkCycle.channelStates.get(path);
+    return state?.selected && state.state === 'pending';
+  });
+}
+function setChannelPending(path) {
+  let state = lurkCycle.channelStates.get(path);
+  if (!state) {
+    state = createChannelCycleState(path);
+    lurkCycle.channelStates.set(path, state);
+  }
+  clearChannelAcquisitionTimer(state);
+  state.state = 'pending'; state.selected = true;
+  state.acquisitionStartedAt = null; state.frame = null;
+  state.lastKnownLive = lurkCycle.latestLiveSet.has(path);
+  state.skipReason = null;
+  return state;
+}
+function countPendingChannels() { return lurkCycle.selectedPaths.filter(p => lurkCycle.channelStates.get(p)?.state === 'pending').length; }
+function choosePassiveFillerPath() {
+  return lurkCycle.selectedPaths.find(path => {
+    const s = lurkCycle.channelStates.get(path);
+    return s?.state === 'completed' && s.lastKnownLive && !isSessionExcluded(path);
+  }) || '';
+}
+// Only the two newly completed frames in an intact three-channel batch may
+// start this handoff. A completed frame is never treated as a new acquisition.
+function prepareThreeChannelCompanionHandoff(previous) {
+  if (!canTransitionAutomatically() || lurkCycle.selectedPaths.length !== 3 ||
+      streamFrames.length !== 2 || previous.newPaths.length !== 2 ||
+      new Set(previous.newPaths).size !== 2) return null;
+  const completed = previous.newPaths;
+  const states = completed.map(path => lurkCycle.channelStates.get(path));
+  if (completed.some((path, i) => {
+    const s = states[i];
+    return !lurkCycle.selectedPaths.includes(path) || !lurkCycle.latestLiveSet.has(path) ||
+      isSessionExcluded(path) || !s?.selected || s.state !== 'completed' ||
+      typeof s.completedAt !== 'number' || s.timerId || !s.frame ||
+      !streamFrames.includes(s.frame) || getFrameAssignedPath(s.frame) !== path ||
+      (getFrameCurrentPath(s.frame) && getFrameCurrentPath(s.frame) !== path) ||
+      s.frame.container?.isConnected === false;
+  }) || states[0].frame === states[1].frame) return null;
+  const pending = lurkCycle.selectedPaths.filter(path => lurkCycle.channelStates.get(path)?.state === 'pending');
+  if (pending.length !== 1 || lurkCycle.selectedPaths.some(path => lurkCycle.channelStates.get(path)?.state === 'active')) return null;
+  const pendingState = lurkCycle.channelStates.get(pending[0]);
+  if (!lurkCycle.latestLiveSet.has(pending[0]) || !pendingState?.selected ||
+      isSessionExcluded(pending[0]) || isPathCoolingDown(pending[0]) ||
+      (pendingState.retryAfter || 0) > nowMs() || pendingState.attemptCount >= 3) return null;
+  return { retained: orderEligiblePaths(completed)[0], completed: [...completed], pending: pending[0] };
+}
+
+// The roster can change during the existing 30-second inter-batch cooldown.
+// Revalidate *all* selected paths, not merely the currently runnable queue.
+function validThreeChannelCompanionHandoff(handoff) {
+  if (lurkCycle.mode !== 'acquiring' || !canTransitionAutomatically() ||
+      lurkCycle.selectedPaths.length !== 3 || lurkCycle.batch ||
+      !handoff || lurkCycle.selectedPaths.filter(p => lurkCycle.channelStates.get(p)?.state === 'pending').length !== 1 ||
+      lurkCycle.selectedPaths.some(p => lurkCycle.channelStates.get(p)?.state === 'active') ||
+      lurkCycle.channelStates.get(handoff.pending)?.state !== 'pending' ||
+      !lurkCycle.latestLiveSet.has(handoff.pending) || isSessionExcluded(handoff.pending) ||
+      isPathCoolingDown(handoff.pending) ||
+      (lurkCycle.channelStates.get(handoff.pending)?.retryAfter || 0) > nowMs()) return false;
+  if (orderEligiblePaths(handoff.completed)[0] !== handoff.retained ||
+      handoff.completed.some(path => {
+        const s = lurkCycle.channelStates.get(path);
+        return !lurkCycle.selectedPaths.includes(path) || !lurkCycle.latestLiveSet.has(path) ||
+          isSessionExcluded(path) || s?.state !== 'completed' || !s.selected;
+      })) return false;
+  const s = lurkCycle.channelStates.get(handoff.retained);
+  return streamFrames.length === 1 && s?.frame === streamFrames[0] &&
+    getFrameAssignedPath(streamFrames[0]) === handoff.retained &&
+    (!getFrameCurrentPath(streamFrames[0]) || getFrameCurrentPath(streamFrames[0]) === handoff.retained) &&
+    streamFrames[0].container?.isConnected !== false;
+}
+
+function cancelThreeChannelCompanionHandoff() {
+  const handoff = lurkCycle.specialCompanionHandoff;
+  lurkCycle.specialCompanionHandoff = null;
+  if (!handoff) return;
+  const s = lurkCycle.channelStates.get(handoff.retained);
+  const sf = s?.frame;
+  if (sf && streamFrames.includes(sf) && getFrameAssignedPath(sf) === handoff.retained &&
+      s.state === 'completed') {
+    removeStreamFrame(sf, 'Cancelling three-channel companion retention', false, 0);
+    s.frame = null;
+  }
+}
+
+function trimFramesForAcquisition(specialKeep = '') {
+  // Called only at a safe boundary. A lone completed filler may be retained
+  // if another channel came online after its original window.
+  const pending = countPendingChannels();
+  const keep = specialKeep || (pending === 1 && streamFrames.length === 1
+    && lurkCycle.channelStates.get(getFrameAssignedPath(streamFrames[0]))?.state === 'completed'
+    ? getFrameAssignedPath(streamFrames[0]) : '');
+  for (const sf of [...streamFrames]) {
+    const path = getFrameAssignedPath(sf);
+    if (path === keep || lurkCycle.channelStates.get(path)?.state === 'active') continue;
+    removeStreamFrame(sf, `Releasing ${path} for next acquisition batch`, false, 0);
+    const state = lurkCycle.channelStates.get(path);
+    if (state) state.frame = null;
+  }
+}
+function beginAcquisitionSelection(selectedPaths, newCycle = true) {
+  // Only the idle/scanning entry is permitted to call this function as a new cycle.
+  if (lurkCycle.cycleCompleted || !['idle','scanning'].includes(lurkCycle.mode)) return;
+  const selected = buildSelectedSet(selectedPaths);
+  if (!selected.length) { lurkCycle.mode = 'scanning'; return; }
+  if (newCycle) lurkCycle.generation += 1;
+  if (isDebugEnabled()) diagnosticCycleStartedAt = diagnosticNowMs();
+  lurkCycle.selectedPaths = selected;
+  for (const path of selected) setChannelPending(path);
+  rebuildAcquisitionQueue();
+  lurkCycle.mode = 'acquiring';
+  pumpAcquisitionQueue();
+}
+function removePathFromSelection(path) {
+  const s = lurkCycle.channelStates.get(path);
+  if (s) s.selected = false;
+  lurkCycle.selectedPaths = lurkCycle.selectedPaths.filter(p => p !== path);
+  lurkCycle.queue = lurkCycle.queue.filter(p => p !== path);
+}
+function markChannelTerminal(path, stateName, reason, cooldownMs = 0) {
+  if (lurkCycle.specialCompanionHandoff?.retained === path ||
+      lurkCycle.specialCompanionHandoff?.pending === path ||
+      lurkCycle.specialCompanionHandoff?.completed.includes(path)) {
+    lurkCycle.specialCompanionHandoff = null;
+  }
+  const state = lurkCycle.channelStates.get(path);
+  if (!state) return;
+  if (state.state === 'active' && typeof state.diagnosticWindowStartedAt === 'number' && isDebugEnabled()) {
+    const elapsed = Math.round(diagnosticNowMs() - state.diagnosticWindowStartedAt);
+    log(`Window interrupted | channel=${path} elapsed=${elapsed}ms reason=${reason} result=${stateName}`, 'warning');
+  }
+  clearChannelAcquisitionTimer(state);
+  const sf = state.frame || findStreamFrameByPath(path);
+  if (sf) removeStreamFrame(sf, `Removing ${path}: ${reason}`, false, cooldownMs);
+  state.frame = null;
+  state.state = stateName; state.skipReason = reason; state.lastKnownLive = lurkCycle.latestLiveSet.has(path);
+  state.acquisitionStartedAt = null;
+  if (stateName === 'deferred') {
+    state.selected = true;
+    state.steadyRetryAfter = nowMs() + STEADY_RECOVERY_COOLDOWN_MS;
+  }
+  else removePathFromSelection(path);
+}
+function maybeAddReplacementChannels() {
+  // A failed top-five frame is not license to promote the sixth-ranked.
+  if (lurkCycle.mode === 'acquiring' && !lurkCycle.batch) refreshSelectionAtSafePoint();
+}
+function requestSettingsReconcileSoon(reason) {
+  lurkCycle.settingsDirty = true;
+  log(`Settings changed; scheduling scheduler reconcile${reason ? ` (${reason})` : ''}`);
+  requestDetectSoon();
+  if (lurkCycle.mode === 'steady' && !prefs.detectPause) reconcileSteadyIframes();
+}
+function reconcileAcquisitionSelectionAfterSettingsChange() {
+  if (lurkCycle.mode !== 'acquiring' || lurkCycle.batch) return;
+  refreshSelectionAtSafePoint();
+}
+function refreshSelectionAtSafePoint() {
+  if (lurkCycle.cycleCompleted || lurkCycle.batch) return false;
+  const desired = buildSelectedSet(lurkCycle.latestLivePaths.filter(p => !isSessionExcluded(p) && !isPathCoolingDown(p)));
+  const desiredSet = new Set(desired);
+  for (const [path,state] of lurkCycle.channelStates) {
+    state.selected = desiredSet.has(path);
+    if (!state.selected && state.frame && state.state !== 'active') {
+      removeStreamFrame(state.frame, 'No longer selected at batch boundary', false, 0);
+      state.frame = null;
+    }
+  }
+  for (const path of desired) {
+    const s = lurkCycle.channelStates.get(path);
+    if (!s) setChannelPending(path);
+    else {
+      s.selected = true;
+      // A confirmed-offline channel that returns before acquisition ends
+      // must receive its own window; previously completed history survives.
+      if (['offline', 'skipped'].includes(s.state) &&
+          ['offline-before-acquisition-complete', 'offline-during-acquisition-cycle'].includes(s.skipReason)) {
+        if (s.completedAt !== null) { s.state = 'completed'; s.skipReason = null; }
+        else if (s.attemptCount < 3) setChannelPending(path);
+        else {
+          s.state = 'deferred';
+          s.steadyRetryAfter = nowMs() + STEADY_RECOVERY_COOLDOWN_MS;
+        }
+      }
+    }
+  }
+  lurkCycle.selectedPaths = desired;
+  lurkCycle.settingsDirty = false;
+  rebuildAcquisitionQueue();
+  return countPendingChannels() > 0;
+}
+function canTransitionAutomatically() {
+  return isActivationPath() && !prefs.detectPause && !lurkCycle.awaitingResumeSnapshot;
+}
+function recordAcquisitionFailure(path, reason) {
+  const s = lurkCycle.channelStates.get(path);
+  if (!s || !s.selected || lurkCycle.mode !== 'acquiring') return;
+  clearChannelAcquisitionTimer(s);
+  const hadCreatedFrame = !!s.frame;
+  if (s.frame) removeStreamFrame(s.frame, `Invalid ${path}: ${reason}`, false, 0);
+  s.frame = null; s.acquisitionStartedAt = null;
+  // A frame's creation already consumed one attempt in scheduleChannelWindow.
+  // Only failed creation needs an increment here.
+  if (!hadCreatedFrame) s.attemptCount += 1;
+  s.skipReason = reason;
+  if (s.attemptCount >= 3) {
+    s.state = 'deferred';
+    s.steadyRetryAfter = nowMs() + STEADY_RECOVERY_COOLDOWN_MS;
+  } else {
+    s.state = 'pending';
+    s.retryAfter = nowMs() + 30000;
+  }
+  rebuildAcquisitionQueue();
+  if (!lurkCycle.batch && !lurkCycle.batchCooldownTimer) {
+    const gen = lurkCycle.generation;
+    lurkCycle.batchCooldownTimer = setTimeout(() => {
+      lurkCycle.batchCooldownTimer = 0;
+      if (gen === lurkCycle.generation && canTransitionAutomatically()) pumpAcquisitionQueue();
+    }, 30000);
+  }
+  if (s.state === 'deferred' && !lurkCycle.batch && !countPendingChannels()) finaliseSteadyIframes();
+}
+function startAcquisitionClock() {
+  if (lurkCycle.clockTimer || lurkCycle.mode !== 'acquiring') return;
+  lurkCycle.lastTimerBeat = nowMs();
+  const gen = lurkCycle.generation;
+  const beat = () => {
+    lurkCycle.clockTimer = 0;
+    if (gen !== lurkCycle.generation || lurkCycle.mode !== 'acquiring') return;
+    const now = nowMs(), gap = Math.max(0, now - (lurkCycle.lastTimerBeat ?? now));
+    if (gap > 90000) {
+      const estimatedGap = gap - 30000;
+      for (const state of lurkCycle.channelStates.values()) {
+        if (state.state === 'active') {
+          state.suspensionDeductionMs = (state.suspensionDeductionMs || 0) + estimatedGap;
+        }
+      }
+      log(`Suspected browser/PC suspension: ${estimatedGap} ms excluded from active windows`, 'warning');
+    }
+    lurkCycle.lastTimerBeat = now;
+    lurkCycle.clockTimer = setTimeout(beat, 30000);
+  };
+  lurkCycle.clockTimer = setTimeout(beat, 30000);
+}
+
+function resumeAcquisitionAfterSnapshot() {
+  if (lurkCycle.mode !== 'acquiring' || prefs.detectPause) return;
+  if (!lurkCycle.batch) { pumpAcquisitionQueue(); return; }
+  const batch = lurkCycle.batch;
+  if (batch.pendingSecond && !batch.openedPaths.includes(batch.pendingSecond)) {
+    // Resume a deferred opening no earlier than 60 seconds after the first.
+    const remaining = Math.max(0,60000-(nowMs()-batch.startedAt));
+    if (lurkCycle.openingTimer) clearTimeout(lurkCycle.openingTimer);
+    const gen = lurkCycle.generation;
+    lurkCycle.openingTimer = setTimeout(() => {
+      lurkCycle.openingTimer = 0;
+      if (gen !== lurkCycle.generation || !canTransitionAutomatically() || lurkCycle.batch !== batch) return;
+      openSecondBatchFrame(batch,batch.pendingSecond);
+    },remaining);
+    return;
+  }
+  for (const path of batch.newPaths) {
+    const state = lurkCycle.channelStates.get(path);
+    if (state?.state !== 'active') continue;
+    clearChannelAcquisitionTimer(state);
+    const remaining = Math.max(0, ACQUISITION_DURATION_MS - (nowMs()-state.acquisitionStartedAt-(state.suspensionDeductionMs||0)));
+    const gen = lurkCycle.generation;
+    state.timerId = setTimeout(() => completeChannelAcquisition(path,gen),remaining);
+  }
+  const remainingEnd = Math.max(0,...batch.newPaths.map(path => {
+    const state = lurkCycle.channelStates.get(path);
+    return state?.state === 'active' ? ACQUISITION_DURATION_MS - (nowMs()-state.acquisitionStartedAt-(state.suspensionDeductionMs||0)) : 0;
+  }));
+  if (remainingEnd <= 0) finishAcquisitionBatch();
+  else scheduleBatchEnd(remainingEnd);
+}
+
+function scheduleChannelWindow(path, frame) {
+  const s = lurkCycle.channelStates.get(path);
+  if (!s) return;
+  s.state = 'active'; s.frame = frame;
+  s.acquisitionStartedAt = nowMs(); s.progressMs = 0;
+  s.validity = 'indeterminate'; s.observedLoad = false; s.suspensionDeductionMs = 0;
+  s.attemptCount += 1;
+  s.diagnosticWindowStartedAt = isDebugEnabled() ? diagnosticNowMs() : null;
+  const gen = lurkCycle.generation;
+  s.timerId = setTimeout(() => completeChannelAcquisition(path,gen), ACQUISITION_DURATION_MS);
+  log(`Window started | channel=${path} generation=${gen} expected=${ACQUISITION_DURATION_MS}ms`, 'lifecycle');
+}
+function completeChannelAcquisition(path, generation) {
+  if (generation !== lurkCycle.generation || lurkCycle.mode !== 'acquiring' || !canTransitionAutomatically()) return;
+  const s = lurkCycle.channelStates.get(path);
+  if (!s || s.state !== 'active') return;
+  const frame = s.frame || findStreamFrameByPath(path);
+  if (!frame || !streamFrames.includes(frame) || getFrameAssignedPath(frame) !== path || !s.lastKnownLive) {
+    markChannelTerminal(path,'deferred','invalid-frame-or-live-state');
+    return;
+  }
+  const elapsed = nowMs() - s.acquisitionStartedAt;
+  const progress = Math.max(s.progressMs, elapsed - (s.suspensionDeductionMs || 0));
+  if (progress < ACQUISITION_DURATION_MS) {
+    s.timerId = setTimeout(() => completeChannelAcquisition(path,generation), ACQUISITION_DURATION_MS - progress);
+    return;
+  }
+  // An inaccessible cross-origin document is not a proven failure; only an
+  // actually observed load/valid same-channel frame may be marked completed.
+  if (!s.observedLoad && s.validity !== 'valid') {
+    s.state = 'indeterminate'; s.skipReason = 'load-unobservable';
+    s.steadyRetryAfter = nowMs() + STEADY_RECOVERY_COOLDOWN_MS;
+    if (frame) { removeStreamFrame(frame, 'Unconfirmed iframe observation budget', false, 0); s.frame = null; }
+  } else {
+    s.state = 'completed'; s.completedAt = nowMs(); s.progressMs = ACQUISITION_DURATION_MS;
+  }
+  clearChannelAcquisitionTimer(s);
+  const diagnosticElapsed = typeof s.diagnosticWindowStartedAt !== 'number' ? null :
+    Math.round(diagnosticNowMs() - s.diagnosticWindowStartedAt);
+  const delta = diagnosticElapsed === null ? null : diagnosticElapsed - ACQUISITION_DURATION_MS;
+  const durationText = diagnosticElapsed === null ? 'actual=unavailable' :
+    `actual=${diagnosticElapsed}ms deviation=${delta >= 0 ? '+' : ''}${delta}ms`;
+  logSchedulerState('Window finished',
+    `${path} expected=${ACQUISITION_DURATION_MS}ms ${durationText} active=${Math.round(progress)}ms result=${s.state}`);
+}
+function scheduleBatchEnd(delay) {
+  if (lurkCycle.batchTimer) clearTimeout(lurkCycle.batchTimer);
+  const gen = lurkCycle.generation;
+  lurkCycle.batchTimer = setTimeout(() => {
+    lurkCycle.batchTimer = 0;
+    if (gen !== lurkCycle.generation || !canTransitionAutomatically()) return;
+    finishAcquisitionBatch();
+  }, delay);
+}
+function finishAcquisitionBatch() {
+  if (lurkCycle.mode !== 'acquiring' || !lurkCycle.batch || !canTransitionAutomatically()) return;
+  // Let per-window timers settle first if they share a due timestamp.
+  for (const path of lurkCycle.batch.newPaths) {
+    const s = lurkCycle.channelStates.get(path);
+    if (s?.state === 'active') completeChannelAcquisition(path,lurkCycle.generation);
+  }
+  if (lurkCycle.batch.newPaths.some(path => lurkCycle.channelStates.get(path)?.state === 'active')) {
+    const remaining = Math.max(1000,...lurkCycle.batch.newPaths.map(p => {
+      const s=lurkCycle.channelStates.get(p);
+      return s?.state === 'active' ? ACQUISITION_DURATION_MS-(nowMs()-s.acquisitionStartedAt-(s.suspensionDeductionMs||0)) : 0;
+    }));
+    scheduleBatchEnd(remaining); return;
+  }
+  const previous = lurkCycle.batch;
+  lurkCycle.batch = null;
+  lurkCycle.openingTimer = 0;
+  refreshSelectionAtSafePoint();
+  if (!countPendingChannels()) { finaliseSteadyIframes(); return; }
+  const special = prepareThreeChannelCompanionHandoff(previous);
+  lurkCycle.specialCompanionHandoff = special;
+  const keepFiller = previous.newPaths.length === 1 && streamFrames.length === 1 &&
+    lurkCycle.channelStates.get(getFrameAssignedPath(streamFrames[0]))?.state === 'completed';
+  if (!keepFiller) {
+    trimFramesForAcquisition(special?.retained || '');
+    lurkCycle.batchCooldownTimer = setTimeout(() => {
+      lurkCycle.batchCooldownTimer = 0;
+      if (canTransitionAutomatically() && lurkCycle.mode === 'acquiring') pumpAcquisitionQueue();
+    }, 30000);
+  } else pumpAcquisitionQueue();
+}
+function openSecondBatchFrame(batch, second) {
+  if (lurkCycle.batch !== batch || !canTransitionAutomatically()) return;
+  batch.pendingSecond = null;
+  if (!lurkCycle.latestLiveSet.has(second) || isSessionExcluded(second)) {
+    scheduleBatchEnd(Math.max(0,batch.startedAt+ACQUISITION_DURATION_MS-nowMs()));
+    return;
+  }
+  const frame = setupFrame(second);
+  if (!frame) {
+    if (lurkCycle.channelStates.get(second)?.state === 'pending') recordAcquisitionFailure(second,'iframe-open-failed');
+    scheduleBatchEnd(Math.max(0,batch.startedAt+ACQUISITION_DURATION_MS-nowMs()));
+    return;
+  }
+  batch.openedPaths.push(second);
+  if (lurkCycle.channelStates.get(second)?.state === 'pending') {
+    batch.newPaths.push(second);
+    scheduleChannelWindow(second,frame);
+  }
+  scheduleBatchEnd(ACQUISITION_DURATION_MS);
+}
+
+function pumpAcquisitionQueue() {
+  if (lurkCycle.mode !== 'acquiring' || !canTransitionAutomatically()) return;
+  if (lurkCycle.batch || lurkCycle.batchCooldownTimer) return;
+  refreshSelectionAtSafePoint();
+  const handoff = lurkCycle.specialCompanionHandoff;
+  if (handoff && !validThreeChannelCompanionHandoff(handoff)) cancelThreeChannelCompanionHandoff();
+  const available = lurkCycle.queue.filter(path => lurkCycle.latestLiveSet.has(path)
+    && (lurkCycle.channelStates.get(path)?.retryAfter || 0) <= nowMs());
+  if (!available.length) {
+    if (!countPendingChannels()) finaliseSteadyIframes();
+    else {
+      const nextRetry = Math.min(...lurkCycle.queue.map(p => lurkCycle.channelStates.get(p)?.retryAfter || nowMs()+30000));
+      const gen = lurkCycle.generation;
+      lurkCycle.batchCooldownTimer = setTimeout(() => {
+        lurkCycle.batchCooldownTimer = 0;
+        if (gen === lurkCycle.generation && canTransitionAutomatically()) pumpAcquisitionQueue();
+      }, Math.max(1000,nextRetry-nowMs()));
+    }
+    return;
+  }
+  const newPaths = available.slice(0, 2);
+  // Do not keep old completed pair while starting a fresh one. Retain one
+  // single completed frame for a late-arriving second channel.
+  const retained = streamFrames.length === 1 && newPaths.length === 1
+    && lurkCycle.channelStates.get(getFrameAssignedPath(streamFrames[0]))?.state === 'completed'
+    && (!lurkCycle.specialCompanionHandoff ||
+        (lurkCycle.specialCompanionHandoff.pending === newPaths[0] &&
+         validThreeChannelCompanionHandoff(lurkCycle.specialCompanionHandoff)));
+  if (!retained) trimFramesForAcquisition();
+  const first = newPaths[0];
+  if (streamFrames.length >= ACQUISITION_IFRAME_LIMIT) return;
+  const f = setupFrame(first);
+  if (!f) { recordAcquisitionFailure(first,'iframe-open-failed'); return; }
+  lurkCycle.specialCompanionHandoff = null;
+  const batch = {newPaths: [first], startedAt:nowMs(), openedPaths:[first], pendingSecond:null};
+  if (retained) batch.openedPaths.unshift(getFrameAssignedPath(streamFrames.find(sf => sf !== f)));
+  lurkCycle.batch = batch;
+  scheduleChannelWindow(first,f);
+  startAcquisitionClock();
+  const second = newPaths.length > 1 ? newPaths[1] : (!retained && lurkCycle.selectedPaths.length === MAX_FRAMES ? choosePassiveFillerPath() : '');
+  if (second && streamFrames.length < ACQUISITION_IFRAME_LIMIT) {
+    const gen = lurkCycle.generation;
+    batch.pendingSecond = second;
+    lurkCycle.openingTimer = setTimeout(() => {
+      lurkCycle.openingTimer = 0;
+      if (gen !== lurkCycle.generation || !canTransitionAutomatically() || lurkCycle.batch !== batch) return;
+      openSecondBatchFrame(batch, second);
+    }, 60000);
+  } else scheduleBatchEnd(ACQUISITION_DURATION_MS);
+  logSchedulerState('Started batch');
+}
+
+function getFinalSelectedPaths() {
+  const eligible = orderEligiblePaths(lurkCycle.latestLivePaths.filter(p => !isSessionExcluded(p)
+    && !['deferred','indeterminate'].includes(lurkCycle.channelStates.get(p)?.state)));
+  // The final batch is protected until steady entry (except explicit revocation/offline).
+  const kept = (lurkCycle.finalRetainedPaths || []).filter(p =>
+    eligible.includes(p) && !!findStreamFrameByPath(p));
+  return [...kept, ...eligible.filter(p => !kept.includes(p))].slice(0,MAX_FRAMES);
+}
+
+function enterSteadyMode(finalPaths) {
+  if (finalPaths.some(path => !findStreamFrameByPath(path))) return false;
+  clearFinaliseTimer();
+  lurkCycle.mode = 'steady';
+  lurkCycle.cycleCompleted = true;
+  lurkCycle.finalRetainedPaths = [];
+  lurkCycle.queue = [];
+  for (const state of lurkCycle.channelStates.values()) {
+    state.selected = finalPaths.includes(state.path);
+  }
+  lurkCycle.selectedPaths = [...finalPaths];
+  reconcileSteadyIframes();
+  setStreamsBadge(streamFrames.length, lurkCycle.latestDetectedLiveCount);
+  const duration = diagnosticCycleStartedAt === null ? 'unavailable' :
+    `${Math.round(diagnosticNowMs() - diagnosticCycleStartedAt)}ms`;
+  logSchedulerState('Entering steady mode', `cycleElapsed=${duration}`);
+  diagnosticCycleStartedAt = null;
+  return true;
+}
+
+function continueFinalisation(generation) {
+  if (lurkCycle.mode !== 'finalising' || generation !== lurkCycle.generation || !canTransitionAutomatically()) return;
+  const wanted = getFinalSelectedPaths();
+  const wantedSet = new Set(wanted);
+  const seen = new Set();
+  for (const sf of [...streamFrames]) {
+    const p = getFrameAssignedPath(sf);
+    if (p && wantedSet.has(p) && !seen.has(p)) { seen.add(p); continue; }
+    removeStreamFrame(sf, 'Removing ineligible finalisation frame', false, 0);
+    const state = lurkCycle.channelStates.get(p);
+    if (state) state.frame = null;
+  }
+  const missing = wanted.filter(path => !findStreamFrameByPath(path));
+  if (!missing.length) { enterSteadyMode(wanted); return; }
+  if (lurkCycle.finaliseTimer) return;
+  const remaining = lurkCycle.lastFinalOpenAt === null ? 0 :
+    Math.max(0, FINAL_REOPEN_STAGGER_MS - (nowMs()-lurkCycle.lastFinalOpenAt));
+  if (remaining > 0) {
+    lurkCycle.finaliseTimer = setTimeout(() => {
+      lurkCycle.finaliseTimer = 0;
+      continueFinalisation(generation);
+    },remaining);
+    return;
+  }
+  const path = missing[0];
+  const frame = setupFrame(path);
+  if (frame) {
+    let state = lurkCycle.channelStates.get(path);
+    if (!state) {
+      state = createChannelCycleState(path);
+      state.state = 'unacquired';
+      lurkCycle.channelStates.set(path,state);
+    }
+    state.frame = frame;
+    state.selected = true;
+    lurkCycle.lastFinalOpenAt = nowMs();
+  }
+  const remainingPaths = getFinalSelectedPaths().filter(p => !findStreamFrameByPath(p));
+  if (!remainingPaths.length) enterSteadyMode(getFinalSelectedPaths());
+  else {
+    lurkCycle.finaliseTimer = setTimeout(() => {
+      lurkCycle.finaliseTimer = 0;
+      continueFinalisation(generation);
+    },frame ? FINAL_REOPEN_STAGGER_MS : DETECT_SOON_MIN_MS);
+  }
+}
+
+function finaliseSteadyIframes() {
+  if (!canTransitionAutomatically() || lurkCycle.cycleCompleted) return;
+  if (lurkCycle.mode !== 'finalising') {
+    lurkCycle.specialCompanionHandoff = null;
+    clearBatchTimers();
+    clearAllAcquisitionTimers();
+    lurkCycle.mode = 'finalising';
+    lurkCycle.finalRetainedPaths = streamFrames.map(getFrameAssignedPath)
+      .filter(p => lurkCycle.channelStates.get(p)?.state === 'completed' && !isSessionExcluded(p));
+    lurkCycle.lastFinalOpenAt = null;
+    logSchedulerState('Entering finalisation');
+  }
+  continueFinalisation(lurkCycle.generation);
+}
+
+function reorderSteadyFrames(paths) {
+  // Moving connected iframes can reload their browsing contexts. Use flex
+  // order for presentation; only reattach frames already orphaned by a lost
+  // overlay, whose browsing contexts cannot be preserved by reparenting.
+  const order = new Map(paths.map((path, index) => [path, index]));
+  const host = getStreamsHost();
+  for (const sf of streamFrames) {
+    if (!sf.container) continue;
+    if (host && !sf.container.isConnected) host.appendChild(sf.container);
+    sf.container.style.order = String(order.get(getFrameAssignedPath(sf)) ?? MAX_FRAMES);
+  }
+  streamFrames.sort((a, b) => {
+    const aRank = order.get(getFrameAssignedPath(a)) ?? Number.MAX_SAFE_INTEGER;
+    const bRank = order.get(getFrameAssignedPath(b)) ?? Number.MAX_SAFE_INTEGER;
+    return aRank - bRank;
+  });
+}
+
+function finishPriorityRestartCleanup(token) {
+  if (lurkCycle.mode !== 'restartCleanup' || token !== lurkCycle.cleanupToken) return;
+  if (lurkCycle.cleanupTimer) clearTimeout(lurkCycle.cleanupTimer);
+  lurkCycle.cleanupTimer = 0;
+  lurkCycle.mode = 'restartAwaitingSnapshot';
+  lurkCycle.restartAfterObservationId = lurkCycle.priorityLastObservation;
+  const elapsed = diagnosticCleanupStartedAt === null ? 'unavailable' :
+    `${Math.round(diagnosticNowMs() - diagnosticCleanupStartedAt)}ms`;
+  logSchedulerState('Controlled cleanup complete; waiting for fresh live snapshot', `elapsed=${elapsed}`);
+  diagnosticSnapshotWaitStartedAt = isDebugEnabled() ? diagnosticNowMs() : null;
+  diagnosticCleanupStartedAt = null;
+  diagnosticLastClosureAt = null;
+  requestDetectSoon();
+}
+
+function advancePriorityRestartCleanup(token) {
+  if (lurkCycle.mode !== 'restartCleanup' || token !== lurkCycle.cleanupToken || !isActivationPath()) return;
+  if (prefs.detectPause || lurkCycle.awaitingResumeSnapshot) return;
+  if (diagnosticCleanupStartedAt === null && isDebugEnabled()) {
+    diagnosticCleanupStartedAt = diagnosticNowMs();
+    log(`Controlled cleanup started | generation=${lurkCycle.generation} frames=${streamFrames.length}`, 'lifecycle');
+  }
+  if (lurkCycle.cleanupTimer) { clearTimeout(lurkCycle.cleanupTimer); lurkCycle.cleanupTimer = 0; }
+  if (!streamFrames.length) {
+    finishPriorityRestartCleanup(token);
+    return;
+  }
+  const elapsed = lurkCycle.lastAutomaticClosureAt === null ? Infinity :
+    nowMs() - lurkCycle.lastAutomaticClosureAt;
+  if (elapsed < FINAL_REOPEN_STAGGER_MS) {
+    const generation = lurkCycle.generation;
+    lurkCycle.cleanupTimer = setTimeout(() => {
+      lurkCycle.cleanupTimer = 0;
+      if (lurkCycle.generation === generation) advancePriorityRestartCleanup(token);
+    }, FINAL_REOPEN_STAGGER_MS - elapsed);
+    return;
+  }
+  // Only count actual automatic closures for spacing. An externally removed
+  // or manually closed frame is never restored just to close it again.
+  const frame = streamFrames[0];
+  const closedPath = getFrameAssignedPath(frame);
+  if (removeStreamFrame(frame, 'Controlled priority reacquisition cleanup', false, 0)) {
+    lurkCycle.lastAutomaticClosureAt = nowMs();
+    if (isDebugEnabled()) {
+      const closedAt = diagnosticNowMs();
+      const gap = diagnosticLastClosureAt === null ? 'first closure' :
+        `gap=${Math.round(closedAt - diagnosticLastClosureAt)}ms`;
+      diagnosticLastClosureAt = closedAt;
+      log(`Closed ${closedPath} | ${gap} remaining=${streamFrames.length}`, 'lifecycle');
+    }
+    const state = lurkCycle.channelStates.get(getFrameAssignedPath(frame));
+    if (state) state.frame = null;
+  }
+  if (!streamFrames.length) {
+    finishPriorityRestartCleanup(token);
+  } else {
+    advancePriorityRestartCleanup(token);
+  }
+}
+
+function commitPriorityRestart(triggerPath, observationId) {
+  if (lurkCycle.mode !== 'steady' || prefs.detectPause || !prefs.autoClose ||
+      observationId !== lurkCycle.priorityLastObservation ||
+      !lurkCycle.latestLiveSet.has(triggerPath) ||
+      !selectQualifyingPriorityEdges(new Set([triggerPath]),
+        lurkCycle.latestLivePaths, lurkCycle.latestLiveCoverage).length) return false;
+  clearSteadyRecoveryTimer();
+  clearFinaliseTimer();
+  clearBatchTimers();
+  clearAllAcquisitionTimers();
+  lurkCycle.specialCompanionHandoff = null;
+  lurkCycle.mode = 'restartCleanup';
+  lurkCycle.generation += 1;
+  lurkCycle.cleanupToken += 1;
+  lurkCycle.lastAutomaticClosureAt = null;
+  diagnosticCleanupStartedAt = null;
+  diagnosticLastClosureAt = null;
+  lurkCycle.restartAfterObservationId = observationId ?? lurkCycle.priorityLastObservation;
+  logSchedulerState('Priority live edge committed; beginning controlled restart', `trigger=${triggerPath}`);
+  advancePriorityRestartCleanup(lurkCycle.cleanupToken);
+  return true;
+}
+
+function beginCommittedReacquisition(livePaths, coverage, observationId) {
+  if (lurkCycle.mode !== 'restartAwaitingSnapshot' || coverage !== 'established' ||
+      observationId <= lurkCycle.restartAfterObservationId ||
+      lurkCycle.priorityLastObservation !== observationId || prefs.detectPause ||
+      !isActivationPath() || streamFrames.length) return false;
+  // This is deliberately NOT resetLurkCycle(): the current route session and
+  // its manual exclusions and live-transition baselines must survive.
+  clearAllAcquisitionTimers();
+  clearBatchTimers();
+  clearFinaliseTimer();
+  clearSteadyRecoveryTimer();
+  lurkCycle.channelStates = new Map();
+  lurkCycle.selectedPaths = [];
+  lurkCycle.queue = [];
+  lurkCycle.batch = null;
+  lurkCycle.specialCompanionHandoff = null;
+  lurkCycle.finalRetainedPaths = [];
+  lurkCycle.lastFinalOpenAt = null;
+  lurkCycle.lastTimerBeat = null;
+  lurkCycle.settingsDirty = false;
+  lurkCycle.cycleCompleted = false;
+  lurkCycle.generation += 1;
+  lurkCycle.mode = 'scanning';
+  lurkCycle.restartAfterObservationId = observationId;
+  const candidates = buildSelectedSet(orderEligiblePaths(livePaths).filter(p => !isPathCoolingDown(p)));
+  beginAcquisitionSelection(candidates, true);
+  const wait = diagnosticSnapshotWaitStartedAt === null ? 'unavailable' :
+    `${Math.round(diagnosticNowMs() - diagnosticSnapshotWaitStartedAt)}ms`;
+  logSchedulerState('Fresh acquisition cycle after priority restart', `snapshotWait=${wait}`);
+  diagnosticSnapshotWaitStartedAt = null;
+  return true;
+}
+
+function selectQualifyingPriorityEdges(edges, livePaths, coverage) {
+  if (coverage !== 'established') return [];
+  const selected = new Set(buildSelectedSet(orderEligiblePaths(livePaths)));
+  return orderEligiblePaths([...edges]).filter(p =>
+    getPriorityRank(p) !== null && selected.has(p) && !isSessionExcluded(p));
+}
+
+function reconcileSteadyIframes(heldPriorityPaths = lurkCycle.priorityPendingPaths) {
+  if (lurkCycle.mode !== 'steady' || !canTransitionAutomatically()) return;
+  const candidatePaths = lurkCycle.latestLivePaths.filter(p => {
+    if (isSessionExcluded(p)) return false;
+    const state = lurkCycle.channelStates.get(p);
+    return !(['deferred','indeterminate'].includes(state?.state) &&
+      nowMs() < (state.steadyRetryAfter ?? Infinity));
+  });
+  // Hold a first-live priority candidate only when it would displace an
+  // existing playing frame; ordinary offline cleanup and empty-slot fill continue.
+  const capacityIsFullAndLive = streamFrames.length >= MAX_FRAMES && streamFrames.every(sf =>
+    lurkCycle.latestLiveSet.has(getFrameAssignedPath(sf)));
+  const desired = buildSelectedSet((prefs.autoClose && capacityIsFullAndLive && heldPriorityPaths?.size)
+    ? candidatePaths.filter(p => !heldPriorityPaths.has(p) || !!findStreamFrameByPath(p)) : candidatePaths);
+  // With auto-management disabled, preserve existing user-allowed frames.
+  const preserve = !prefs.autoClose;
+  const desiredSet = new Set(desired);
+  for (const sf of [...streamFrames]) {
+    const p = getFrameAssignedPath(sf);
+    if (isSessionExcluded(p) || !whitelistSet.has(channelNameFromPath(p)) ||
+        (!preserve && (!desiredSet.has(p) || !lurkCycle.latestLiveSet.has(p)))) {
+      removeStreamFrame(sf, 'Steady eligibility/priority reconcile', false, 0);
+      const state = lurkCycle.channelStates.get(p);
+      if (state) state.frame = null;
+    }
+  }
+  // A routine single vacant slot remains immediate. When several slots are
+  // vacant, recover one at a time so expensive Twitch players do not start in
+  // the same tick. A pending timer also guards against 10-second detect polls
+  // bypassing the 30-second spacing.
+  const missingCount = desired.filter(p => !findStreamFrameByPath(p)).length;
+  const multiSlotRecovery = missingCount > 1;
+  let opened = false;
+  if (!lurkCycle.steadyRecoveryTimer) {
+    for (const p of desired) {
+      if (streamFrames.length >= MAX_FRAMES) break;
+      if (findStreamFrameByPath(p) || isPathCoolingDown(p) || isSessionExcluded(p)) continue;
+      const frame = setupFrame(p);
+      if (!frame) continue;
+      let state = lurkCycle.channelStates.get(p);
+      if (!state) {
+        state = createChannelCycleState(p);
+        state.state = 'unacquired';
+        lurkCycle.channelStates.set(p,state);
+      }
+      state.frame = frame;
+      state.selected = true;
+      // Steady recovery is a new unacquired frame, never a points/window claim.
+      if (['deferred','indeterminate'].includes(state.state)) {
+        state.state = 'unacquired';
+        state.steadyRetryAfter = null;
+      }
+      opened = true;
+      if (multiSlotRecovery) break;
+    }
+    if (opened && multiSlotRecovery && desired.some(p => !findStreamFrameByPath(p))) {
+      const generation = lurkCycle.generation;
+      lurkCycle.steadyRecoveryTimer = setTimeout(() => {
+        lurkCycle.steadyRecoveryTimer = 0;
+        if (lurkCycle.generation === generation && lurkCycle.mode === 'steady' && canTransitionAutomatically()) {
+          reconcileSteadyIframes();
+        }
+      }, FINAL_REOPEN_STAGGER_MS);
+    }
+  }
+  lurkCycle.selectedPaths = orderSelectedPaths(streamFrames.map(getFrameAssignedPath));
+  lurkCycle.settingsDirty = false;
+  reorderSteadyFrames(lurkCycle.selectedPaths);
+}
+
+function isNewPriorityObservation(observationId) {
+  const id = observationId === undefined ? ++lurkCycle.priorityObservationCounter : observationId;
+  if (!Number.isSafeInteger(id) || id <= lurkCycle.priorityLastObservation) return false;
+  lurkCycle.priorityObservationCounter = Math.max(lurkCycle.priorityObservationCounter, id);
+  lurkCycle.priorityLastObservation = id;
+  return true;
+}
+
+function observePriorityTransitions(observationId, livePaths, coverage) {
+  const pendingPaths = new Set();
+  const edges = new Set();
+  if (!isNewPriorityObservation(observationId)) return { pendingPaths, edges };
+  const reported = new Set(livePaths);
+  // Follow all whitelisted channels, including those not currently prioritised:
+  // promoting an already-live channel must not fabricate a new live edge.
+  for (const name of prefs.whitelist) {
+    const path = channelPathFromName(name);
+    if (!path) continue;
+    const live = reported.has(path);
+    if (!live && coverage !== 'established') continue;
+    let s = lurkCycle.priorityObservations.get(path);
+    if (!s) {
+      s = { status: 'unknown', offlineCount: 0, liveCount: 0, priorityAtLiveStart: false };
+      lurkCycle.priorityObservations.set(path, s);
+    }
+    if (!live) {
+      s.liveCount = 0;
+      s.priorityAtLiveStart = false;
+      s.offlineCount += 1;
+      if (s.offlineCount >= 2) {
+        if (s.status !== 'offline' && getPriorityRank(path) !== null) {
+          log(`Priority offline confirmed | channel=${path} observation=${lurkCycle.priorityLastObservation}`, 'info');
+        }
+        s.status = 'offline';
+      }
+    } else {
+      s.offlineCount = 0;
+      s.liveCount += 1;
+      if (s.liveCount === 1) s.priorityAtLiveStart = getPriorityRank(path) !== null;
+      if (s.status === 'offline' && s.liveCount === 1 && s.priorityAtLiveStart) {
+        pendingPaths.add(path);
+        log(`Priority live candidate | channel=${path} observation=${lurkCycle.priorityLastObservation}`, 'lifecycle');
+      }
+      if (s.liveCount >= 2) {
+        if (s.status === 'offline' && s.priorityAtLiveStart && getPriorityRank(path) !== null) {
+          edges.add(path);
+          log(`Priority live confirmed | channel=${path} observation=${lurkCycle.priorityLastObservation}`, 'success');
+        }
+        s.status = 'live';
+      }
+    }
+  }
+  lurkCycle.priorityPendingPaths = pendingPaths;
+  return { pendingPaths, edges };
+}
+
+function clearPriorityTransitionBaseline() {
+  lurkCycle.priorityObservations.clear();
+  lurkCycle.priorityPendingPaths.clear();
+}
+
+function reconcileLurkCycle(liveWhitelistPaths, detectedLiveCount, coverage = 'established', observationId) {
+  if (prefs.detectPause) return;
+  const resuming = lurkCycle.awaitingResumeSnapshot;
+  if (resuming) {
+    lurkCycle.awaitingResumeSnapshot = false;
+    clearPriorityTransitionBaseline();
+  }
+  const reported = Array.from(liveWhitelistPaths || []);
+  const priorityTransitions = observePriorityTransitions(observationId, reported, coverage);
+  // At the 50-edge limit, omission cannot establish offline status.
+  if (coverage === 'uncertain') {
+    for (const p of lurkCycle.latestLivePaths) {
+      if (!reported.includes(p) && !isSessionExcluded(p) && whitelistSet.has(channelNameFromPath(p))) reported.push(p);
+    }
+  }
+  lurkCycle.latestLivePaths = orderEligiblePaths(reported);
+  lurkCycle.latestLiveSet = new Set(lurkCycle.latestLivePaths);
+  lurkCycle.latestDetectedLiveCount = detectedLiveCount;
+  lurkCycle.latestLiveCoverage = coverage;
+
+  for (const state of lurkCycle.channelStates.values()) {
+    state.lastKnownLive = lurkCycle.latestLiveSet.has(state.path);
+  }
+
+  if (lurkCycle.mode === 'idle' || lurkCycle.mode === 'scanning') {
+    const eligible = lurkCycle.latestLivePaths.filter(path => !isPathCoolingDown(path));
+    beginAcquisitionSelection(buildSelectedSet(eligible), true);
+    return;
+  }
+
+  if (lurkCycle.mode === 'restartCleanup') {
+    // A committed cleanup survives changes to Auto-manage and live roster.
+    if (coverage === 'established') advancePriorityRestartCleanup(lurkCycle.cleanupToken);
+    return;
+  }
+  if (lurkCycle.mode === 'restartAwaitingSnapshot') {
+    // Only an independent, complete post-cleanup observation authorises re-entry.
+    if (lurkCycle.priorityLastObservation > lurkCycle.restartAfterObservationId &&
+        (observationId === undefined || observationId === lurkCycle.priorityLastObservation)) {
+      beginCommittedReacquisition(lurkCycle.latestLivePaths, coverage, lurkCycle.priorityLastObservation);
+    }
+    return;
+  }
+
+  if (lurkCycle.mode === 'steady') {
+    const qualified = selectQualifyingPriorityEdges(priorityTransitions.edges, lurkCycle.latestLivePaths, coverage);
+    if (qualified.length && prefs.autoClose &&
+        commitPriorityRestart(qualified[0], lurkCycle.priorityLastObservation)) return;
+    reconcileSteadyIframes();
+    return;
+  }
+
+  if (lurkCycle.mode === 'finalising') {
+    lurkCycle.settingsDirty = false;
+    continueFinalisation(lurkCycle.generation);
+    return;
+  }
+
+  if (lurkCycle.mode !== 'acquiring') return;
+  if (resuming) resumeAcquisitionAfterSnapshot();
+
+  let lostSelectedChannels = 0;
+  for (const path of [...lurkCycle.selectedPaths]) {
+    if (lurkCycle.latestLiveSet.has(path)) continue;
+    const state = lurkCycle.channelStates.get(path);
+    if (!state) continue;
+
+    if (state.state === 'active') {
+      markChannelTerminal(path, 'skipped', 'offline-before-acquisition-complete');
+    } else {
+      markChannelTerminal(path, 'offline', 'offline-during-acquisition-cycle');
+    }
+    lostSelectedChannels += 1;
+  }
+
+  if (lostSelectedChannels) maybeAddReplacementChannels(lostSelectedChannels);
+  if (lurkCycle.settingsDirty) reconcileAcquisitionSelectionAfterSettingsChange();
+  pumpAcquisitionQueue();
+}
+
+function isActiveAcquisitionFrame(sf) {
+  if (lurkCycle.mode !== 'acquiring') return false;
+  const path = getFrameAssignedPath(sf);
+  const state = lurkCycle.channelStates.get(path);
+  return !!(state?.selected && state.state === 'active' && state.frame === sf);
+}
+
+function handleAcquisitionFrameFailure(sf, reason) {
+  const path = getFrameAssignedPath(sf);
+  if (!path || !isActiveAcquisitionFrame(sf)) return false;
+  recordAcquisitionFailure(path, reason);
+  return true;
+}
+
+function handleManualStreamClose(sf) {
+  const path = getFrameAssignedPath(sf);
+  if (!path) return;
+  // Explicit manual closure wins over every automatic phase and persists only
+  // for this route session, including when autoClose or detection is disabled.
+  lurkCycle.manualExclusions.add(path);
+  const state = lurkCycle.channelStates.get(path);
+  if (state) markChannelTerminal(path, 'skipped', 'closed-by-user', 0);
+  else removeStreamFrame(sf, 'Closed manually', false, 0);
+  removePathFromSelection(path);
+  lurkCycle.latestLivePaths = lurkCycle.latestLivePaths.filter(p => p !== path);
+  lurkCycle.latestLiveSet.delete(path);
+  lurkCycle.finalRetainedPaths = lurkCycle.finalRetainedPaths.filter(p => p !== path);
+  setStreamsBadge(streamFrames.length, lurkCycle.latestDetectedLiveCount);
+  if (!prefs.detectPause) requestDetectSoon();
+}
+
+function revokeWhitelistPath(path) {
+  const p = channelPathFromName(path);
+  if (!p) return;
+  const state = lurkCycle.channelStates.get(p);
+  if (state) markChannelTerminal(p, 'skipped', 'removed-from-whitelist', 0);
+  else {
+    const sf = findStreamFrameByPath(p);
+    if (sf) removeStreamFrame(sf, 'Removed from whitelist', false, 0);
+  }
+  removePathFromSelection(p);
+  lurkCycle.latestLivePaths = lurkCycle.latestLivePaths.filter(x => x !== p);
+  lurkCycle.latestLiveSet.delete(p);
+  lurkCycle.finalRetainedPaths = lurkCycle.finalRetainedPaths.filter(x => x !== p);
+  clearPathOpening(p);
+  clearPathCooldown(p);
+  setStreamsBadge(streamFrames.length, lurkCycle.latestDetectedLiveCount);
+}
+
+function findOtherFrameForPath(path, exclude) {
+  const wanted = channelPathFromName(path);
+  if (!wanted) return null;
+  for (const sf of streamFrames) {
+    if (!sf || sf === exclude || sf.frame === exclude?.frame) continue;
+    if (getFrameAssignedPath(sf) === wanted || getFrameCurrentPath(sf) === wanted) return sf;
+  }
+  return null;
+}
+
+function removeStreamFrame(sf, reason, updateBadge = true, cooldownMs = REOPEN_COOLDOWN_MS) {
+  if (!sf) return false;
+  if (reason) log(reason, String(reason).startsWith('Controlled priority') ? 'lifecycle' : 'warning');
+  const frame = sf.frame;
+  const assignedPath = getFrameAssignedPath(sf);
+  if (assignedPath && cooldownMs > 0) markReopenCooldown(assignedPath, cooldownMs);
+  safeTearDownStream(sf);
+  const before = streamFrames.length;
+  streamFrames = streamFrames.filter(x => x !== sf && x.frame !== frame);
+  if (updateBadge && before !== streamFrames.length) setStreamsBadge(streamFrames.length, null);
+  return before !== streamFrames.length;
+}
+
+// ---- Raid detection (respects autoClose) ----
+function checkAndHandleRaid(sf) {
+  if (prefs.detectPause) return false;
+  const acquisitionFrame = isActiveAcquisitionFrame(sf);
+  if (!prefs.autoClose && !acquisitionFrame && lurkCycle.mode !== 'finalising') return false;
+
+  try {
+    const doc = safeFrameDoc(sf);
+    if (!doc) return false;
+
+    const url = doc.location.href;
+    const assignedPath = getFrameAssignedPath(sf);
+    const currentPath = getFrameCurrentPath(sf);
+    if (!assignedPath || !currentPath) return false;
+
+    const hasRaidReferrer = url.includes('?referrer=raid') || url.includes('&referrer=raid');
+    const navigatedAway = currentPath !== assignedPath;
+    if (!hasRaidReferrer && !navigatedAway) return false;
+
+    if (navigatedAway && acquisitionFrame) {
+      return handleAcquisitionFrameFailure(sf, `navigated-away-during-acquisition:${currentPath}`);
+    }
+    if (navigatedAway && lurkCycle.mode === 'finalising') {
+      removeStreamFrame(sf, 'Finalisation frame navigated away', false, 0);
+      const original = lurkCycle.channelStates.get(assignedPath);
+      if (original) original.frame = null;
+      requestDetectSoon();
+      return true;
+    }
+
+    if (navigatedAway) markReopenCooldown(assignedPath, RAID_REOPEN_COOLDOWN_MS);
+
+    const newChannel = channelNameFromPath(currentPath);
+    if (!newChannel) return false;
+
+    const duplicate = findOtherFrameForPath(currentPath, sf);
+    if (duplicate) {
+      removeStreamFrame(sf, `Frame ${assignedPath} navigated to ${currentPath}, but that channel is already open. Closing duplicate frame.`, true, 0);
+      requestDetectSoon();
+      return true;
+    }
+
+    const isAllowed = whitelistSet.has(newChannel) || prefs.priorityChannels.includes(newChannel);
+    if (!isAllowed) {
+      removeStreamFrame(sf, `Frame ${assignedPath} navigated to non-allowed ${currentPath}. Closing and allowing source to reopen if still live.`);
+      requestDetectSoon();
+      return true;
+    }
+
+    if (navigatedAway) {
+      log(`Frame ${assignedPath} navigated to allowed ${currentPath}. Reassigning frame.`);
+      sf.assignedPath = currentPath;
+      sf.currentPath = currentPath;
+      requestDetectSoon();
+    }
+  } catch (e) {
+    log(`Raid check error: ${e.message || String(e)}`, 'error');
+  }
+  return false;
 }
 
 function isActivationPath() {
@@ -187,34 +1516,14 @@ function nowMs() {
   return Date.now();
 }
 
-/* =========================
-   Narrow iframe doc-change safety net
-   - resets derived caches only
-   - does NOT reset click counters/cooldowns
-   ========================= */
-function noteFrameDoc(sf, doc) {
-  try {
-    if (!sf || !doc) return;
-    if (sf.lastDoc === doc) return;
-
-    sf.lastDoc = doc;
-
-    // Reset only cache/derived state (negligible behavioural change)
-    sf.chatDoc = doc;
-    sf.chatLinkCache = null;
-    sf.chatHasLink = false;
-    sf.chatWasActive = false;
-    sf.chatLastCheck = 0;
-  } catch {
-    /* noop */
-  }
-}
-
 // ---- Refresh timer ----
 function armRefreshTimer() {
   if (!prefs.autoRefresh) return;
   if (refreshJob !== -1) return;
-  refreshJob = setTimeout(() => location.reload(), (4 * 3600000) + Math.floor(Math.random() * 10000));
+  refreshJob = setTimeout(() => {
+    logSchedulerState('Reloading parent page', 'reason=scheduled-4-hour-auto-refresh');
+    location.reload();
+  }, (4 * 3600000) + Math.floor(Math.random() * 10000));
 }
 
 function disarmRefreshTimer() {
@@ -223,20 +1532,16 @@ function disarmRefreshTimer() {
   refreshJob = -1;
 }
 
-// ---- Player preference enforcement ----
+// ---- Player preferences ----
 function applyPlayerPrefs() {
   try {
     const wantMuted = '{"default":false,"carousel":false}';
-    const wantQuality = '{"default":"160p30"}';
     if (localStorage.getItem('video-muted') !== wantMuted) localStorage.setItem('video-muted', wantMuted);
-    if (localStorage.getItem('video-quality') !== wantQuality) localStorage.setItem('video-quality', wantQuality);
     if (localStorage.getItem('mature') !== 'true') localStorage.setItem('mature', 'true');
     if (prefs.lowLatDisable) {
       if (localStorage.getItem('lowLatencyModeEnabled') !== 'false') localStorage.setItem('lowLatencyModeEnabled', 'false');
     }
-  } catch {
-    /* noop */
-  }
+  } catch { /* noop */ }
 }
 
 // ---- Overlay mount/unmount ----
@@ -298,9 +1603,6 @@ function ensureStylesInstalled() {
 #${OVERLAY_ID} .tl-btn-primary{
   background:linear-gradient(180deg, #9146ff, #772ce8); border-color:transparent; color:white;
 }
-#${OVERLAY_ID} .tl-btn-danger{
-  background:linear-gradient(180deg, #f43f5e, #be123c); border-color:transparent; color:white;
-}
 
 #${OVERLAY_ID} .tl-chiplist{ display:flex; flex-wrap:wrap; gap:8px; margin-top:10px; }
 #${OVERLAY_ID} .tl-chip{
@@ -318,6 +1620,7 @@ function ensureStylesInstalled() {
 #${OVERLAY_ID} .tl-switch input[type="checkbox"]{
   width:38px; height:22px; appearance:none; background:#2b2b31; border-radius:999px;
   position:relative; outline:none; border:1px solid #3a3a41; cursor:pointer;
+  flex-shrink: 0;
 }
 #${OVERLAY_ID} .tl-switch input[type="checkbox"]::after{
   content:''; width:18px; height:18px; border-radius:50%; background:#c9cad2;
@@ -329,11 +1632,6 @@ function ensureStylesInstalled() {
 
 #${OVERLAY_ID} .tl-slider{ display:flex; align-items:center; gap:10px; }
 #${OVERLAY_ID} .tl-slider input[type="range"]{ width:100%; accent-color:#9146ff; }
-
-#${OVERLAY_ID} .tl-footer{
-  position:sticky; bottom:0; padding:12px 14px; display:flex; justify-content:flex-start; gap:8px;
-  background:#18181b; border-top:1px solid #2a2a2e;
-}
 
 #${OVERLAY_ID} .tl-fab{
   position:fixed; right:12px; bottom:12px; z-index:2147483647;
@@ -389,9 +1687,7 @@ function mountOverlay() {
   try {
     document.documentElement.classList.add('tl-autolurk');
     document.body.classList.add('tl-autolurk');
-  } catch {
-    /* noop */
-  }
+  } catch { /* noop */ }
 
   return true;
 }
@@ -400,9 +1696,7 @@ function unmountOverlay() {
   try {
     document.documentElement.classList.remove('tl-autolurk');
     document.body.classList.remove('tl-autolurk');
-  } catch {
-    /* noop */
-  }
+  } catch { /* noop */ }
 
   const existing = document.getElementById(OVERLAY_ID);
   if (existing) safeRemoveNode(existing);
@@ -439,9 +1733,6 @@ function isTheatreOn(btn) {
 function stopTheatreSync(sf) {
   if (!sf) return;
 
-  if (sf.theatreObserver) {
-    try { sf.theatreObserver.disconnect(); } catch { /* noop */ }
-  }
   if (sf.theatreInterval) {
     clearInterval(sf.theatreInterval);
   }
@@ -449,7 +1740,6 @@ function stopTheatreSync(sf) {
     clearTimeout(sf.theatreStopTimer);
   }
 
-  sf.theatreObserver = null;
   sf.theatreInterval = 0;
   sf.theatreStopTimer = 0;
   sf.theatreDoc = null;
@@ -519,25 +1809,11 @@ function ensureTheatreMode(sf) {
         sf.theatreTries = 0;
       }
       if (attempt()) stopTheatreSync(sf);
-    }, 1000);
+    }, THEATRE_SYNC_INTERVAL_MS);
   }
 
-  if (!sf.theatreObserver) {
-    const doc = safeFrameDoc(sf);
-    if (!doc) return;
-
-    sf.theatreDoc = doc;
-    sf.theatreObserver = new MutationObserver(() => {
-      if (attempt()) stopTheatreSync(sf);
-    });
-
-    try {
-      sf.theatreObserver.observe(doc, { childList: true, subtree: true });
-      sf.theatreStopTimer = setTimeout(() => stopTheatreSync(sf), MAX_MS + 500);
-    } catch {
-      try { sf.theatreObserver.disconnect(); } catch { /* noop */ }
-      sf.theatreObserver = null;
-    }
+  if (!sf.theatreStopTimer) {
+    sf.theatreStopTimer = setTimeout(() => stopTheatreSync(sf), MAX_MS + 500);
   }
 }
 
@@ -545,6 +1821,17 @@ function ensureTheatreMode(sf) {
 function onFrameLoaded(e) {
   const obj = streamFrames.find(x => x.frame === e.target);
   if (!obj) return;
+  clearPathOpening(getFrameAssignedPath(obj));
+  const path = getFrameAssignedPath(obj);
+  const state = lurkCycle.channelStates.get(path);
+  const observedPath = getFrameChannelPath(obj);
+  const accessibleDoc = safeFrameDoc(obj);
+  if (state && state.frame === obj && !isSessionExcluded(path) &&
+      (observedPath === path || (!accessibleDoc && !observedPath))) {
+    state.observedLoad = true;
+    // A cross-origin load is unverified evidence, not confirmation of playback.
+    state.validity = observedPath === path ? 'same-channel-load' : 'cross-origin-load-unverified';
+  }
 
   try {
     ['pushState', 'replaceState'].forEach(fn => {
@@ -562,24 +1849,12 @@ function onFrameLoaded(e) {
       prox._tl_wrapped = true;
       h[fn] = prox;
     });
-  } catch {
-    /* noop */
-  }
+  } catch { /* noop */ }
 
-  obj.lastDoc = safeFrameDoc(obj) || null;
-
-  obj.chatDoc = null;
-  obj.chatHasLink = false;
-  obj.chatWasActive = false;
-  obj.chatLastCheck = 0;
-  obj.chatLinkCache = null;
-  obj.chatClicks = 0;
-  obj.chatLastClick = 0;
-
-  obj.hostScanLast = 0;
-
+  if (prefs.detectPause) return;
   stopTheatreSync(obj);
   ensureTheatreMode(obj);
+  checkAndHandleRaid(obj);
 }
 
 function setFrameSize(item) {
@@ -590,23 +1865,44 @@ function setFrameSize(item) {
 
 function safeTearDownStream(sf) {
   try { stopTheatreSync(sf); } catch { /* noop */ }
+  try { clearPathOpening(getFrameAssignedPath(sf)); } catch { /* noop */ }
+  try {
+    const frame = sf?.frame;
+    if (frame) {
+      frame.removeEventListener('load', onFrameLoaded);
+      frame.src = 'about:blank';
+      frame.removeAttribute('srcdoc');
+    }
+  } catch { /* noop */ }
+  try {
+    if (sf?.container && typeof sf.container.replaceChildren === 'function') sf.container.replaceChildren();
+  } catch { /* noop */ }
   safeRemoveNode(sf?.container);
+  try {
+    sf.frame = null;
+    sf.container = null;
+  } catch { /* noop */ }
 }
 
 function teardownAllStreams() {
   try {
     for (const sf of streamFrames) safeTearDownStream(sf);
-  } catch {
-    /* noop */
-  }
+  } catch { /* noop */ }
   streamFrames.length = 0;
 }
 
 function setupFrame(url) {
-  log(`Setting up new frame for ${url}`);
+  const assignedPath = channelPathFromName(url);
+  if (!assignedPath || isSessionExcluded(assignedPath) || !whitelistSet.has(channelNameFromPath(assignedPath))) return null;
+  if (streamFrames.length >= MAX_FRAMES) return null;
+  if (lurkCycle.mode === 'acquiring' && streamFrames.length >= ACQUISITION_IFRAME_LIMIT) return null;
+  if (isPathOpening(assignedPath) || isPathCoolingDown(assignedPath)) return null;
+
+  log(`Setting up new frame for ${assignedPath}`);
+  markPathOpening(assignedPath);
 
   const elem = document.createElement('iframe');
-  elem.src = url;
+  elem.src = assignedPath;
   elem.style.width = '1100px';
   elem.style.height = '480px';
   elem.style.gridColumnStart = '1';
@@ -622,29 +1918,13 @@ function setupFrame(url) {
   const result = {
     container,
     frame: elem,
-    timeout: 0,
-    wait: 0,
-    theatreObserver: null,
+    assignedPath,
+    currentPath: assignedPath,
     theatreInterval: 0,
     theatreStopTimer: 0,
     theatreDoc: null,
     theatreStartedAt: 0,
-    theatreTries: 0,
-
-    lastDoc: null,
-
-    chatPath: '',
-    chatDoc: null,
-    chatClicks: 0,
-    chatLastClick: 0,
-    chatHasLink: false,
-    chatWasActive: false,
-    chatLastCheck: 0,
-    chatLinkCache: null,
-
-    hostScanLast: 0,
-
-    _path: ''
+    theatreTries: 0
   };
   setFrameSize(result);
 
@@ -654,10 +1934,17 @@ function setupFrame(url) {
   closeBtn.style.gridRowStart = '1';
   closeBtn.style.zIndex = '666';
   closeBtn.addEventListener('click', () => {
-    safeTearDownStream(result);
-    streamFrames = streamFrames.filter(x => x.frame !== elem);
-    setStreamsBadge(streamFrames.length, null);
+    handleManualStreamClose(result);
   });
+
+  const channelName = channelNameFromPath(assignedPath);
+  if (prefs.priorityChannels.includes(channelName)) {
+    const starSpan = document.createElement('span');
+    starSpan.textContent = '⭐ ';
+    starSpan.style.marginRight = '4px';
+    starSpan.title = 'Priority channel – preferred when slots are full';
+    closeBtn.prepend(starSpan);
+  }
 
   container.append(elem, closeBtn);
 
@@ -681,9 +1968,7 @@ function headersToPlain(hLike) {
     } else if (hLike && typeof hLike === 'object') {
       for (const [k, v] of Object.entries(hLike)) out[String(k).toLowerCase()] = String(v);
     }
-  } catch {
-    /* noop */
-  }
+  } catch { /* noop */ }
 
   for (const k of Object.keys(out)) {
     if (FORBIDDEN_HEADERS.has(k)) delete out[k];
@@ -734,9 +2019,7 @@ function responseLooksUnauthed(root) {
         if (msg.includes('authentication')) return true;
       }
     }
-  } catch {
-    /* noop */
-  }
+  } catch { /* noop */ }
   return false;
 }
 
@@ -766,105 +2049,26 @@ function summariseErrors(root) {
   }
 }
 
-// ---- Chat tab gating ----
-function isTabActive(el) {
-  try {
-    if (!el) return false;
-    const sel = el.getAttribute('aria-selected');
-    if (sel === 'true') return true;
-    const pressed = el.getAttribute('aria-pressed');
-    if (pressed === 'true') return true;
-    const parent = el.closest('[aria-selected="true"],[aria-pressed="true"]');
-    return !!parent;
-  } catch {
-    return false;
-  }
-}
-
-function handleChatTab(sf, doc, pathLower) {
-  try {
-    const p = pathLower || '';
-
-    if (sf.chatPath !== p) {
-      sf.chatPath = p;
-      sf.chatDoc = doc || null;
-
-      // Path change is a genuine stream context change; reset click gating.
-      sf.chatClicks = 0;
-      sf.chatLastClick = 0;
-
-      sf.chatHasLink = false;
-      sf.chatWasActive = false;
-      sf.chatLastCheck = 0;
-      sf.chatLinkCache = null;
-    } else if (sf.chatDoc !== doc) {
-      // Doc identity change: reset derived caches only (do not reset click counters).
-      sf.chatDoc = doc || null;
-      sf.chatHasLink = false;
-      sf.chatWasActive = false;
-      sf.chatLastCheck = 0;
-      sf.chatLinkCache = null;
-    }
-
-    const now = nowMs();
-
-    const cached = sf.chatLinkCache;
-    const cacheValid = !!(cached && cached.isConnected && cached.ownerDocument === doc);
-
-    const canSkipQuery = (
-      sf.chatHasLink === true &&
-      sf.chatWasActive === true &&
-      sf.chatDoc === doc &&
-      cacheValid &&
-      (now - (sf.chatLastCheck || 0)) < 60000
-    );
-
-    if (canSkipQuery) {
-      return true;
-    }
-
-    let chatLink = cached;
-    if (!cacheValid) {
-      chatLink = doc.querySelector('a[tabname="chat"]');
-      sf.chatLinkCache = chatLink || null;
-    }
-
-    if (!chatLink) {
-      sf.chatHasLink = false;
-      sf.chatWasActive = false;
-      sf.chatLastCheck = now;
-      return false;
-    }
-
-    sf.chatHasLink = true;
-    sf.chatLastCheck = now;
-
-    const active = isTabActive(chatLink);
-    sf.chatWasActive = active;
-
-    if (!active) {
-      const cooled = (now - (sf.chatLastClick || 0)) >= 15000;
-      if (cooled && sf.chatClicks < 3) {
-        sf.chatLastClick = now;
-        sf.chatClicks += 1;
-        chatLink.click();
-        setTimeout(() => ensureTheatreMode(sf), 300);
-      }
-    }
-
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-// ---- Detection loop ----
+// ---- Detection loop with exponential backoff ----
 async function detect() {
   if (!isActivationPath()) return;
-  if (prefs.detectPause || detectBusy) return;
+  if (prefs.detectPause) {
+    stopDetectLoop();
+    return;
+  }
+  if (detectBusy) {
+    detectSoonAfterBusy = true;
+    return;
+  }
   if (!fetchOpts?.url || !fetchOpts?.opts) return;
 
   detectBusy = true;
+  const detectGeneration = lurkCycle.generation;
+  const requestEpoch = detectionEpoch;
+  const beganAwaitingResume = lurkCycle.awaitingResumeSnapshot;
+  const responseIsStale = () => requestEpoch !== detectionEpoch ||
+    (lurkCycle.awaitingResumeSnapshot && !beganAwaitingResume);
+  let requestSuccess = false;
   try {
     let items = null;
 
@@ -883,16 +2087,16 @@ async function detect() {
         fetchOpts._anonLastFlip = nowMs();
         flippedThisPass = true;
         usedAnonymous = nextAnon;
-        log(`detect() HTTP auth error; retrying with anonymous=${String(nextAnon)}`);
+        log(`detect() HTTP auth error; retrying with anonymous=${String(nextAnon)}`, 'warning');
         try {
           text = await doRequest(nextAnon);
           fetchOpts.anonymous = nextAnon;
         } catch (err2) {
-          log(`detect() request failed: ${err2?.message || String(err2)}`);
+          log(`detect() request failed: ${err2?.message || String(err2)}`, 'error');
           text = null;
         }
       } else {
-        log(`detect() request failed: ${err?.message || String(err)}`);
+        log(`detect() request failed: ${err?.message || String(err)}`, 'error');
         text = null;
       }
     }
@@ -901,7 +2105,7 @@ async function detect() {
       try {
         parsed = JSON.parse(text);
       } catch (e) {
-        log(`detect() JSON parse failed: ${e?.message || String(e)}`);
+        log(`detect() JSON parse failed: ${e?.message || String(e)}`, 'error');
         parsed = null;
       }
     }
@@ -913,7 +2117,7 @@ async function detect() {
       if (!Array.isArray(edges) && responseLooksUnauthed(root) && !flippedThisPass && canFlipAnonymous()) {
         const nextAnon = !usedAnonymous;
         fetchOpts._anonLastFlip = nowMs();
-        log(`detect() payload looks unauthenticated; retrying with anonymous=${String(nextAnon)}`);
+        log(`detect() payload looks unauthenticated; retrying with anonymous=${String(nextAnon)}`, 'warning');
         try {
           const t2 = await doRequest(nextAnon);
           const p2 = JSON.parse(t2);
@@ -921,189 +2125,66 @@ async function detect() {
           const e2 = r2?.data?.currentUser?.followedLiveUsers?.edges;
           if (Array.isArray(e2)) {
             fetchOpts.anonymous = nextAnon;
-            items = e2
-              .map(e => e?.node?.login)
-              .filter(Boolean)
-              .map(s => `/${String(s).toLowerCase()}`);
+            items = e2.map(e => channelPathFromName(e?.node?.login)).filter(Boolean);
           } else {
             const summary = summariseErrors(r2);
-            log(`Live list missing after retry.${summary ? ` Errors: ${summary}` : ''}`);
+            log(`Live list missing after retry.${summary ? ` Errors: ${summary}` : ''}`, 'warning');
             items = null;
           }
         } catch (e) {
-          log(`detect() retry failed: ${e?.message || String(e)}`);
+          log(`detect() retry failed: ${e?.message || String(e)}`, 'error');
           items = null;
         }
       } else if (Array.isArray(edges)) {
-        items = edges
-          .map(e => e?.node?.login)
-          .filter(Boolean)
-          .map(s => `/${String(s).toLowerCase()}`);
+        items = edges.map(e => channelPathFromName(e?.node?.login)).filter(Boolean);
       } else {
         const summary = summariseErrors(root);
-        log(`Live list missing or unexpected.${summary ? ` Errors: ${summary}` : ''}`);
+        log(`Live list missing or unexpected.${summary ? ` Errors: ${summary}` : ''}`, 'warning');
         items = null;
       }
     } else {
       items = null;
     }
 
+    // Neither a pre-pause request nor a pre-resume request is fresh evidence.
+    if (responseIsStale()) return;
+    const coverage = Array.isArray(items) && items.length >= 50 ? 'uncertain' : 'established';
     const itemsSet = Array.isArray(items) ? new Set(items) : null;
+    const itemsArray = Array.isArray(items) ? items : [];
 
     if (itemsSet) {
       detectFailStreak = 0;
       if (fetchOpts) fetchOpts._forceCaptureUntil = 0;
+      requestSuccess = true;
     } else {
       detectFailStreak += 1;
       if (detectFailStreak >= 3) {
         fetchOpts._forceCaptureUntil = nowMs() + CAPTURE_REARM_MS;
       }
+      requestSuccess = false;
     }
 
-    const nextFrames = [];
-    const seenPaths = new Set();
+    if (!isActivationPath() || prefs.detectPause || detectGeneration !== lurkCycle.generation) return;
 
-    for (const sf of streamFrames) {
-      const doc = safeFrameDoc(sf);
-      if (!doc) {
-        log(`Frame ${sf.frame?.src || '(unknown)'} invalid`);
-        safeTearDownStream(sf);
-        continue;
-      }
-
-      // Narrow safety net: cache-only resets on doc identity change
-      noteFrameDoc(sf, doc);
-
-      const pathLower = tryGetPathLower(doc);
-      sf._path = pathLower;
-
-      if (pathLower) {
-        if (!seenPaths.has(pathLower)) {
-          sf.wait = 0;
-          seenPaths.add(pathLower);
-        } else if (++sf.wait > 2) {
-          log(`Frame ${pathLower} duplicated`);
-          safeTearDownStream(sf);
-          continue;
-        }
-      }
-
-      if (handleChatTab(sf, doc, pathLower)) {
-        nextFrames.push(sf);
-        continue;
-      }
-
-      let hostLink = doc.querySelector('a[data-a-target="hosting-indicator"]');
-
-      if (!hostLink) {
-        const allowFallback = (sf.timeout >= 2) && ((nowMs() - (sf.hostScanLast || 0)) >= HOST_FALLBACK_COOLDOWN_MS);
-        if (allowFallback) {
-          sf.hostScanLast = nowMs();
-          hostLink = Array
-            .from(doc.querySelectorAll('a.tw-link'))
-            .find(a => /Watch\s+\w+\s+with\s+\d+\s+viewers/.test(a.innerText));
-        }
-      }
-
-      if (hostLink) {
-        log(`Frame ${pathLower || sf.frame?.src} redirecting to ${hostLink.href}`);
-        hostLink.click();
-        setTimeout(() => ensureTheatreMode(sf), 500);
-      }
-
-      const vid = doc.querySelector('video');
-      if (vid && !vid.paused && !vid.ended && vid.readyState > 2) {
-        sf.timeout = 0;
-      } else if (++sf.timeout > 6) {
-        log(`Frame ${pathLower || sf.frame?.src} timed out`);
-        safeTearDownStream(sf);
-        continue;
-      }
-
-      nextFrames.push(sf);
+    for (const sf of [...streamFrames]) {
+      checkAndHandleRaid(sf);
     }
 
-    streamFrames = nextFrames;
-
-    if (prefs.autoClose && itemsSet) {
-      const kept = [];
-      for (const sf of streamFrames) {
-        const p = sf._path || getFramePathLower(sf);
-        sf._path = p;
-
-        if (p && !itemsSet.has(p)) {
-          log(`Frame ${p} auto-closing`);
-          safeTearDownStream(sf);
-          continue;
-        }
-        kept.push(sf);
-      }
-      streamFrames = kept;
+    if (!itemsSet) {
+      setStreamsBadge(streamFrames.length, null);
+      return;
     }
 
-    const openCandidates = (Array.isArray(items))
-      ? ((prefs.whitelist.length)
-        ? items.filter(x => whitelistSet.has(x.slice(1)))
-        : items)
-      : [];
-
-    if (streamFrames.length > MAX_FRAMES) {
-      if (openCandidates.length) {
-        const desired = new Set(openCandidates.slice(0, MAX_FRAMES));
-        const kept = [];
-        const extras = [];
-
-        for (const fr of streamFrames) {
-          const p = fr._path || getFramePathLower(fr);
-          fr._path = p;
-          if (p && desired.has(p)) {
-            kept.push(fr);
-            desired.delete(p);
-          } else {
-            extras.push(fr);
-          }
-        }
-
-        const allowedExtras = Math.max(0, MAX_FRAMES - kept.length);
-        for (const fr of extras.slice(0, allowedExtras)) kept.push(fr);
-
-        for (const fr of extras.slice(allowedExtras)) {
-          log(`Closing extra frame ${fr._path || fr.frame?.src}`);
-          safeTearDownStream(fr);
-        }
-        streamFrames = kept;
-      } else {
-        const toClose = streamFrames.slice(MAX_FRAMES);
-        for (const fr of toClose) {
-          log(`Closing extra frame ${fr._path || fr.frame?.src}`);
-          safeTearDownStream(fr);
-        }
-        streamFrames = streamFrames.slice(0, MAX_FRAMES);
-      }
-    }
-
-    const openPathsSet = new Set(streamFrames.map(f => f._path).filter(Boolean));
-
-    const slots = Math.max(0, MAX_FRAMES - streamFrames.length);
-    if (slots > 0 && openCandidates.length) {
-      const needToOpen = [];
-      for (const p of openCandidates) {
-        if (!openPathsSet.has(p)) needToOpen.push(p);
-        if (needToOpen.length >= slots) break;
-      }
-
-      if (needToOpen.length) {
-        applyPlayerPrefs();
-        needToOpen.forEach(setupFrame);
-      }
-    }
+    clearExpiredPathState(coverage === 'established' ? itemsSet : null);
+    const liveWhitelistPaths = buildLiveWhitelistPaths(itemsSet);
+    reconcileLurkCycle(liveWhitelistPaths, itemsArray.length, coverage, ++lurkCycle.priorityObservationCounter);
 
     if (prefs.autoCinema) {
       for (const sf of streamFrames) {
         const doc = safeFrameDoc(sf);
         if (!doc) continue;
 
-        const isSyncing = !!(sf.theatreObserver || sf.theatreInterval);
+        const isSyncing = !!sf.theatreInterval;
         const docChanged = !!(sf.theatreDoc && sf.theatreDoc !== doc);
 
         if (!isSyncing || docChanged) ensureTheatreMode(sf);
@@ -1113,10 +2194,63 @@ async function detect() {
     setStreamsBadge(streamFrames.length, Array.isArray(items) ? items.length : null);
   } finally {
     detectBusy = false;
+    const stale = responseIsStale() || detectGeneration !== lurkCycle.generation;
+    if (!stale) {
+      if (requestSuccess) {
+        consecutiveErrors = 0;
+        detectIntervalMs = 10000;
+      } else {
+        consecutiveErrors++;
+        detectIntervalMs = Math.min(300000, 10000 * Math.pow(2, consecutiveErrors));
+        log(`Detection failed (${consecutiveErrors} consecutive). Next retry in ${detectIntervalMs/1000}s`, 'warning');
+      }
+    }
+    const nextDelay = stale || detectSoonAfterBusy ? DETECT_SOON_MIN_MS : detectIntervalMs;
+    detectSoonAfterBusy = false;
+    scheduleDetect(nextDelay);
   }
 }
 
-// ---- Settings UI / helpers ----
+function scheduleDetect(delayMs = detectIntervalMs) {
+  if (detectTimer) clearTimeout(detectTimer);
+  detectTimer = null;
+  detectTimerDueAt = 0;
+  if (!isActivationPath() || prefs.detectPause) return;
+  const delay = Math.max(0, Number(delayMs) || 0);
+  detectTimerDueAt = nowMs() + delay;
+  detectTimer = setTimeout(() => {
+    detectTimer = null;
+    detectTimerDueAt = 0;
+    detect();
+  }, delay);
+}
+
+function requestDetectSoon(delayMs = DETECT_SOON_MIN_MS) {
+  if (!isActivationPath() || prefs.detectPause) return;
+  if (detectBusy) {
+    detectSoonAfterBusy = true;
+    return;
+  }
+  const delay = Math.max(DETECT_SOON_MIN_MS, Number(delayMs) || 0);
+  const dueAt = nowMs() + delay;
+  if (detectTimer && detectTimerDueAt && detectTimerDueAt <= dueAt) return;
+  scheduleDetect(delay);
+}
+
+function startDetectLoop() {
+  if (prefs.detectPause || detectTimer) return;
+  scheduleDetect();
+}
+
+function stopDetectLoop() {
+  if (detectTimer) {
+    clearTimeout(detectTimer);
+    detectTimer = null;
+  }
+  detectTimerDueAt = 0;
+}
+
+// ---- Settings UI ----
 function setRefresh(value) {
   prefs.autoRefresh = value;
   if (value) armRefreshTimer();
@@ -1152,7 +2286,7 @@ function makeSwitch(id, label, hint, init, onChange) {
 }
 
 function renderWhitelistChips(container) {
-  container.innerHTML = '';
+  container.replaceChildren();
   prefs.whitelist.forEach(name => {
     const chip = document.createElement('span');
     chip.className = 'tl-chip';
@@ -1166,28 +2300,106 @@ function renderWhitelistChips(container) {
       if (idx > -1) prefs.whitelist.splice(idx, 1);
       whitelistSet = new Set(prefs.whitelist);
       GM.setValue('whitelist', prefs.whitelist.join(','));
+
+      const priorityIdx = prefs.priorityChannels.indexOf(name);
+      if (priorityIdx !== -1) {
+        prefs.priorityChannels.splice(priorityIdx, 1);
+        GM.setValue('priorityChannels', prefs.priorityChannels.join(','));
+        const priorityChipsContainer = document.getElementById('tl-priority-chips');
+        if (priorityChipsContainer) renderPriorityChips(priorityChipsContainer);
+        log(`Removed ${name} from priority list due to whitelist removal`);
+      }
+
+      revokeWhitelistPath(name);
       renderWhitelistChips(container);
+      requestSettingsReconcileSoon('whitelist removal');
     });
     chip.append(x);
     container.append(chip);
   });
 }
 
-async function setupControls() {
-  await loadPrefs();
+function renderPriorityChips(container) {
+  container.replaceChildren();
+  prefs.priorityChannels.forEach((name, idx) => {
+    const chip = document.createElement('span');
+    chip.className = 'tl-chip';
+    chip.appendChild(document.createTextNode(`${name} `));
+
+    const upBtn = document.createElement('button');
+    upBtn.type = 'button';
+    upBtn.dataset.up = 'true';
+    upBtn.textContent = '▲';
+    upBtn.disabled = idx === 0;
+    upBtn.setAttribute('aria-label', `Move ${name} up`);
+
+    const downBtn = document.createElement('button');
+    downBtn.type = 'button';
+    downBtn.dataset.down = 'true';
+    downBtn.textContent = '▼';
+    downBtn.disabled = idx === prefs.priorityChannels.length - 1;
+    downBtn.setAttribute('aria-label', `Move ${name} down`);
+
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.dataset.remove = 'true';
+    removeBtn.textContent = '×';
+    removeBtn.setAttribute('aria-label', `Remove ${name}`);
+
+    upBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      if (idx === 0) return;
+      const newOrder = [...prefs.priorityChannels];
+      [newOrder[idx - 1], newOrder[idx]] = [newOrder[idx], newOrder[idx - 1]];
+      updatePriorityOrder(newOrder);
+    });
+    downBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      if (idx === prefs.priorityChannels.length - 1) return;
+      const newOrder = [...prefs.priorityChannels];
+      [newOrder[idx], newOrder[idx + 1]] = [newOrder[idx + 1], newOrder[idx]];
+      updatePriorityOrder(newOrder);
+    });
+    removeBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      const newOrder = prefs.priorityChannels.filter((_, i) => i !== idx);
+      updatePriorityOrder(newOrder);
+    });
+
+    chip.append(upBtn, downBtn, removeBtn);
+    container.appendChild(chip);
+  });
+}
+
+function updatePriorityOrder(newOrder) {
+  prefs.priorityChannels = normalizeChannelList(newOrder);
+  GM.setValue('priorityChannels', prefs.priorityChannels.join(','));
+  const chipsContainer = document.getElementById('tl-priority-chips');
+  if (chipsContainer) renderPriorityChips(chipsContainer);
+  requestSettingsReconcileSoon('priority order');
+}
+
+function restoreStreamContainers(host) {
+  if (!host) return;
+  for (const sf of streamFrames) {
+    if (sf?.container && sf.container.parentElement !== host) host.appendChild(sf.container);
+  }
+}
+
+async function setupControls(sessionToken = activationEpoch) {
+  if (!(await loadPrefs(sessionToken))) return;
+  if (!isActivationPath() || sessionToken !== activationEpoch) return;
   setRefresh(prefs.autoRefresh);
 
   applyPlayerPrefs();
 
-  if (!mountOverlay()) {
-    setTimeout(setupControls, 50);
-    return;
-  }
+  if (!mountOverlay()) return;
 
   overlayRoot = document.getElementById(OVERLAY_ID) || overlayRoot;
   if (!overlayRoot) return;
 
   streamsHostEl = overlayRoot.querySelector(`#${STREAMS_ID}`) || streamsHostEl;
+  restoreStreamContainers(streamsHostEl);
   for (const child of Array.from(overlayRoot.children)) {
     if (child && child.id !== STREAMS_ID) safeRemoveNode(child);
   }
@@ -1207,6 +2419,7 @@ async function setupControls() {
   badge.textContent = '0 streams';
   header.append(title, badge);
 
+  // Whitelist section
   const sWL = document.createElement('div');
   sWL.className = 'tl-section';
   const sWLTitle = document.createElement('div');
@@ -1235,19 +2448,84 @@ async function setupControls() {
 
   wlRow.addEventListener('submit', e => {
     e.preventDefault();
-    const v = wlInput.value.trim().toLowerCase();
-    if (!v || prefs.whitelist.includes(v)) return;
+    const v = normalizeChannelName(wlInput.value);
+    if (!v) return;
+    clearPathCooldown(v);
+    if (prefs.whitelist.includes(v)) {
+      wlInput.value = '';
+      requestDetectSoon();
+      return;
+    }
     prefs.whitelist.push(v);
     prefs.whitelist.sort();
     whitelistSet = new Set(prefs.whitelist);
     GM.setValue('whitelist', prefs.whitelist.join(','));
     wlInput.value = '';
     renderWhitelistChips(chips);
+    requestSettingsReconcileSoon('whitelist addition');
   });
 
   renderWhitelistChips(chips);
   sWL.append(sWLTitle, wlRow, chips);
 
+  // Priority channels section
+  const sPriority = document.createElement('div');
+  sPriority.className = 'tl-section';
+  const sPriorityTitle = document.createElement('div');
+  sPriorityTitle.className = 'tl-section-title';
+  sPriorityTitle.textContent = 'Priority channels (5-slot preference order)';
+
+  const priorityRow = document.createElement('form');
+  priorityRow.className = 'tl-row';
+  priorityRow.autocomplete = 'off';
+
+  const priorityInput = document.createElement('input');
+  priorityInput.className = 'tl-input';
+  priorityInput.placeholder = 'Add priority channel';
+  priorityInput.spellcheck = false;
+
+  const priorityAdd = document.createElement('button');
+  priorityAdd.className = 'tl-btn tl-btn-primary';
+  priorityAdd.type = 'submit';
+  priorityAdd.textContent = 'Add';
+
+  priorityRow.append(priorityInput, priorityAdd);
+
+  const priorityChips = document.createElement('div');
+  priorityChips.className = 'tl-chiplist';
+  priorityChips.id = 'tl-priority-chips';
+
+  function addPriorityChannel(name) {
+    name = normalizeChannelName(name);
+    if (!name) return;
+    clearPathCooldown(name);
+    if (prefs.priorityChannels.includes(name)) {
+      requestDetectSoon();
+      return;
+    }
+    prefs.priorityChannels.push(name);
+    if (!whitelistSet.has(name)) {
+      prefs.whitelist.push(name);
+      whitelistSet.add(name);
+      GM.setValue('whitelist', prefs.whitelist.join(','));
+      renderWhitelistChips(chips);
+    }
+    GM.setValue('priorityChannels', prefs.priorityChannels.join(','));
+    renderPriorityChips(priorityChips);
+    requestSettingsReconcileSoon('priority addition');
+  }
+
+  priorityRow.addEventListener('submit', e => {
+    e.preventDefault();
+    const val = normalizeChannelName(priorityInput.value);
+    if (val) addPriorityChannel(val);
+    priorityInput.value = '';
+  });
+
+  renderPriorityChips(priorityChips);
+  sPriority.append(sPriorityTitle, priorityRow, priorityChips);
+
+  // Behaviour switches
   const sSW = document.createElement('div');
   sSW.className = 'tl-section';
   const sSWTitle = document.createElement('div');
@@ -1257,7 +2535,7 @@ async function setupControls() {
   const grid = document.createElement('div');
   grid.className = 'tl-grid';
   grid.append(
-    makeSwitch('sw-autoclose', 'Auto-close raids & hosts', 'Remove frames not in your live list', prefs.autoClose, v => {
+    makeSwitch('sw-autoclose', 'Auto-manage open streams', 'Close raids, duplicates, offline streams, and streams outside your selected set', prefs.autoClose, v => {
       prefs.autoClose = v;
       GM.setValue('autoClose', v);
     }),
@@ -1278,15 +2556,35 @@ async function setupControls() {
     }),
     makeSwitch('sw-pause', 'Pause streams detection', 'Stops polling & frame changes', prefs.detectPause, v => {
       prefs.detectPause = v;
+      detectionEpoch += 1; // Invalidate requests started before either pause boundary.
       GM.setValue('detectPause', v);
+      if (v) {
+        clearPriorityTransitionBaseline();
+        stopDetectLoop();
+        // Pause only detection/transitions; the current acquisition session survives.
+      } else if (isActivationPath()) {
+        lurkCycle.awaitingResumeSnapshot = true;
+        consecutiveErrors = 0;
+        detectIntervalMs = 10000;
+        startDetectLoop();
+        requestDetectSoon();
+      }
     }),
     makeSwitch('sw-panelopen', 'Open panel on load', 'Show settings drawer automatically on this page', prefs.panelAutoOpen, v => {
       prefs.panelAutoOpen = v;
       GM.setValue('panelAutoOpen', v);
+    }),
+    makeSwitch('sw-debug', 'Debug mode (console logs)', 'Show detailed script logs', isDebugEnabled(), v => {
+      try {
+        if (v) localStorage.setItem('tl_debug', 'true');
+        else localStorage.removeItem('tl_debug');
+        log('Debug mode ' + (v ? 'enabled' : 'disabled'));
+      } catch { /* noop */ }
     })
   );
   sSW.append(sSWTitle, grid);
 
+  // Frame scale slider
   const sSL = document.createElement('div');
   sSL.className = 'tl-section';
   const sSLTitle = document.createElement('div');
@@ -1318,19 +2616,7 @@ async function setupControls() {
   sliderRow.append(range, out);
   sSL.append(sSLTitle, sliderRow);
 
-  const foot = document.createElement('div');
-  foot.className = 'tl-footer';
-
-  const closeAll = document.createElement('button');
-  closeAll.className = 'tl-btn tl-btn-danger';
-  closeAll.textContent = 'Close all streams';
-  closeAll.addEventListener('click', () => {
-    teardownAllStreams();
-    setStreamsBadge(0, null);
-  });
-  foot.append(closeAll);
-
-  panel.append(header, sWL, sSW, sSL, foot);
+  panel.append(header, sWL, sPriority, sSW, sSL);
 
   const fab = document.createElement('button');
   fab.type = 'button';
@@ -1357,49 +2643,25 @@ async function setupControls() {
   }
 }
 
-// ---- Detect loop control ----
-function startDetectLoop() {
-  if (detectJob !== -1) return;
-  detectJob = setInterval(detect, 10000);
-}
-
-function stopDetectLoop() {
-  if (detectJob === -1) return;
-  clearInterval(detectJob);
-  detectJob = -1;
-}
-
 // ---- Tab injection ----
 function markTabNode(node) {
-  try {
-    if (!node) return;
-    node.setAttribute(TAB_MARK_ATTR, TAB_MARK_VAL);
-  } catch {
-    /* noop */
-  }
+  try { if (node) node.setAttribute(TAB_MARK_ATTR, TAB_MARK_VAL); } catch { /* noop */ }
 }
 
 function findMarkedAutoLurkTabNode(within) {
   try {
     const scope = within && within.querySelector ? within : document;
     return scope.querySelector(`[${TAB_MARK_ATTR}="${TAB_MARK_VAL}"]`);
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 
 function pruneDuplicateAutoLurkTabs(preferredContainer) {
   try {
     const nodes = Array.from(document.querySelectorAll(`[${TAB_MARK_ATTR}="${TAB_MARK_VAL}"]`));
     if (nodes.length <= 1) return;
-
     const keep = (preferredContainer && nodes.find(n => preferredContainer.contains(n))) || nodes[0];
-    for (const n of nodes) {
-      if (n !== keep) safeRemoveNode(n);
-    }
-  } catch {
-    /* noop */
-  }
+    for (const n of nodes) if (n !== keep) safeRemoveNode(n);
+  } catch { /* noop */ }
 }
 
 function isFollowingLinkAnchor(a) {
@@ -1409,9 +2671,7 @@ function isFollowingLinkAnchor(a) {
     if (hrefAttr.startsWith('/directory/following')) return true;
     const p = a.pathname;
     return typeof p === 'string' && p.startsWith('/directory/following');
-  } catch {
-    return false;
-  }
+  } catch { return false; }
 }
 
 function isActivationLinkAnchor(a) {
@@ -1421,67 +2681,41 @@ function isActivationLinkAnchor(a) {
     if (hrefAttr === activationPath || hrefAttr.endsWith(activationPath)) return true;
     const p = a.pathname;
     return typeof p === 'string' && p === activationPath;
-  } catch {
-    return false;
-  }
+  } catch { return false; }
 }
 
 function resolveTabNodeForAnchor(a) {
   try {
     if (!a) return null;
-    return (
-      a.closest('li[role="presentation"], li[role="tab"], [role="tab"]') ||
-      a.closest('li') ||
-      null
-    );
-  } catch {
-    return null;
-  }
+    return a.closest('li[role="presentation"], li[role="tab"], [role="tab"]') || a.closest('li') || null;
+  } catch { return null; }
 }
 
 function adoptLegacyAutoLurkTabInContainer(container) {
   try {
     if (!container || !container.querySelectorAll) return false;
-
     const anchors = Array.from(container.querySelectorAll('a'));
     const a = anchors.find(isActivationLinkAnchor);
     if (!a) return false;
-
     const tabNode = resolveTabNodeForAnchor(a);
-    if (!tabNode) return false;
-
-    if (!container.contains(tabNode)) return false;
-
+    if (!tabNode || !container.contains(tabNode)) return false;
     markTabNode(tabNode);
     return true;
-  } catch {
-    return false;
-  }
+  } catch { return false; }
 }
 
 function scoreFromTabsMetrics({ distinctCount, liCount, hasTablist }) {
-  if (distinctCount >= 2 && liCount >= 2) {
-    return (distinctCount * 10) + liCount + (hasTablist ? 5 : 0);
-  }
-
-  if (hasTablist && distinctCount >= 1 && liCount >= 2) {
-    return 19;
-  }
-
+  if (distinctCount >= 2 && liCount >= 2) return (distinctCount * 10) + liCount + (hasTablist ? 5 : 0);
+  if (hasTablist && distinctCount >= 1 && liCount >= 2) return 19;
   return -1;
 }
 
 function computeTabsContainerMetrics(container) {
   try {
-    if (!container || !container.isConnected) {
-      return { score: -1, tablistRank: 0, distinctCount: 0, anchorCount: 0, liCount: 0, hasTablist: false };
-    }
-
+    if (!container || !container.isConnected) return { score: -1, tablistRank: 0, distinctCount: 0, anchorCount: 0, liCount: 0, hasTablist: false };
     const liCount = container.querySelectorAll('li[role="presentation"], li[role="tab"], [role="tab"]').length;
-
     const anchors = Array.from(container.querySelectorAll('a')).filter(isFollowingLinkAnchor);
     const anchorCount = anchors.length;
-
     const distinct = new Set();
     for (const a of anchors) {
       const hrefAttr = a.getAttribute('href') || '';
@@ -1489,18 +2723,13 @@ function computeTabsContainerMetrics(container) {
       if (key) distinct.add(key);
     }
     const distinctCount = distinct.size;
-
     const isRoleTablist = container.getAttribute('role') === 'tablist';
     const withinTablist = !!container.closest('[role="tablist"]');
     const hasTablist = isRoleTablist || withinTablist;
     const tablistRank = isRoleTablist ? 2 : (withinTablist ? 1 : 0);
-
     const score = scoreFromTabsMetrics({ distinctCount, liCount, hasTablist });
-
     return { score, tablistRank, distinctCount, anchorCount, liCount, hasTablist };
-  } catch {
-    return { score: -1, tablistRank: 0, distinctCount: 0, anchorCount: 0, liCount: 0, hasTablist: false };
-  }
+  } catch { return { score: -1, tablistRank: 0, distinctCount: 0, anchorCount: 0, liCount: 0, hasTablist: false }; }
 }
 
 function compareDocumentOrder(a, b) {
@@ -1510,25 +2739,19 @@ function compareDocumentOrder(a, b) {
     if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
     if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
     return 0;
-  } catch {
-    return 0;
-  }
+  } catch { return 0; }
 }
 
 function findBestTabsContainer() {
   try {
     if (!document.body) return null;
-
     if (cachedTabsContainer && cachedTabsContainer.isConnected) {
       const m = computeTabsContainerMetrics(cachedTabsContainer);
       if (m.score >= 19) return cachedTabsContainer;
     }
-
     const anchors = Array.from(document.querySelectorAll('a')).filter(isFollowingLinkAnchor);
     if (!anchors.length) return null;
-
     const candidatesSet = new Set();
-
     for (const a of anchors) {
       const li = a.closest('li[role="presentation"], li[role="tab"], [role="tab"]');
       if (li && li.parentElement) candidatesSet.add(li.parentElement);
@@ -1537,69 +2760,28 @@ function findBestTabsContainer() {
       const tablist = a.closest('[role="tablist"]');
       if (tablist) candidatesSet.add(tablist);
     }
-
     const candidates = Array.from(candidatesSet);
     if (!candidates.length) return null;
-
-    let best = null;
-    let bestM = null;
-
+    let best = null, bestM = null;
     for (const c of candidates) {
       const m = computeTabsContainerMetrics(c);
       if (m.score < 0) continue;
-
-      if (!best) {
-        best = c;
-        bestM = m;
-        continue;
-      }
-
-      if (m.score > bestM.score) {
-        best = c;
-        bestM = m;
-        continue;
-      }
+      if (!best) { best = c; bestM = m; continue; }
+      if (m.score > bestM.score) { best = c; bestM = m; continue; }
       if (m.score < bestM.score) continue;
-
-      if (m.tablistRank > bestM.tablistRank) {
-        best = c;
-        bestM = m;
-        continue;
-      }
+      if (m.tablistRank > bestM.tablistRank) { best = c; bestM = m; continue; }
       if (m.tablistRank < bestM.tablistRank) continue;
-
-      if (m.distinctCount > bestM.distinctCount) {
-        best = c;
-        bestM = m;
-        continue;
-      }
+      if (m.distinctCount > bestM.distinctCount) { best = c; bestM = m; continue; }
       if (m.distinctCount < bestM.distinctCount) continue;
-
-      if (m.anchorCount > bestM.anchorCount) {
-        best = c;
-        bestM = m;
-        continue;
-      }
+      if (m.anchorCount > bestM.anchorCount) { best = c; bestM = m; continue; }
       if (m.anchorCount < bestM.anchorCount) continue;
-
-      if (m.liCount > bestM.liCount) {
-        best = c;
-        bestM = m;
-        continue;
-      }
+      if (m.liCount > bestM.liCount) { best = c; bestM = m; continue; }
       if (m.liCount < bestM.liCount) continue;
-
-      if (compareDocumentOrder(c, best) < 0) {
-        best = c;
-        bestM = m;
-      }
+      if (compareDocumentOrder(c, best) < 0) { best = c; bestM = m; }
     }
-
     cachedTabsContainer = best;
     return best;
-  } catch {
-    return null;
-  }
+  } catch { return null; }
 }
 
 function scheduleTabInjection(containerHint) {
@@ -1616,62 +2798,31 @@ function scheduleTabInjection(containerHint) {
 function maybeInjectTab(containerOverride) {
   if (!isFollowingArea() || isActivationPath()) return false;
   if (!document.body) return false;
-
   const container = (containerOverride && containerOverride.isConnected) ? containerOverride : findBestTabsContainer();
   if (!container) return false;
-
   const existingInContainer = findMarkedAutoLurkTabNode(container);
-  if (existingInContainer) {
-    pruneDuplicateAutoLurkTabs(container);
-    return true;
-  }
-
-  if (adoptLegacyAutoLurkTabInContainer(container)) {
-    pruneDuplicateAutoLurkTabs(container);
-    return true;
-  }
-
+  if (existingInContainer) { pruneDuplicateAutoLurkTabs(container); return true; }
+  if (adoptLegacyAutoLurkTabInContainer(container)) { pruneDuplicateAutoLurkTabs(container); return true; }
   const existingGlobal = findMarkedAutoLurkTabNode(null);
-  if (existingGlobal && !container.contains(existingGlobal)) {
-    safeRemoveNode(existingGlobal);
-  }
-
+  if (existingGlobal && !container.contains(existingGlobal)) safeRemoveNode(existingGlobal);
   const tabItems = container.querySelectorAll('li[role="presentation"], li[role="tab"], [role="tab"]');
   if (!tabItems.length) return false;
-
   const lastTab = tabItems[tabItems.length - 1];
-
-  if (findMarkedAutoLurkTabNode(container)) {
-    pruneDuplicateAutoLurkTabs(container);
-    return true;
-  }
-
+  if (findMarkedAutoLurkTabNode(container)) { pruneDuplicateAutoLurkTabs(container); return true; }
   let tag = 'li';
-  try {
-    const t = lastTab?.tagName;
-    if (t && typeof t === 'string') tag = t.toLowerCase();
-  } catch {
-    /* noop */
-  }
-
+  try { const t = lastTab?.tagName; if (t && typeof t === 'string') tag = t.toLowerCase(); } catch { /* noop */ }
   const newTab = document.createElement(tag);
   newTab.className = lastTab.className || '';
-  newTab.innerHTML = lastTab.innerHTML;
+  for (const child of Array.from(lastTab.childNodes || [])) {
+    newTab.appendChild(child.cloneNode(true));
+  }
   markTabNode(newTab);
-
   const link = newTab.querySelector('a');
   if (!link) return false;
-
   try { link.setAttribute('href', activationPath); } catch { link.href = activationPath; }
-
   const tNode = link.querySelector("[class^='ScTitle']");
   if (tNode) tNode.innerText = 'Auto-lurk';
-
-  if (findMarkedAutoLurkTabNode(container)) {
-    pruneDuplicateAutoLurkTabs(container);
-    return true;
-  }
-
+  if (findMarkedAutoLurkTabNode(container)) { pruneDuplicateAutoLurkTabs(container); return true; }
   container.appendChild(newTab);
   log('Auto-lurk navigation tab injected');
   return true;
@@ -1691,43 +2842,20 @@ function clearTabsCaches() {
 }
 
 function ensureTabsObserverAttached() {
-  if (!isFollowingArea() || isActivationPath()) {
-    disconnectTabsObserver();
-    clearTabsCaches();
-    return;
-  }
-
+  if (!isFollowingArea() || isActivationPath()) { disconnectTabsObserver(); clearTabsCaches(); return; }
   const container = findBestTabsContainer();
-  if (!container) {
-    disconnectTabsObserver();
-    return;
-  }
-
+  if (!container) { disconnectTabsObserver(); return; }
   if (tabsObserver && tabsObservedRoot === container) return;
-
   disconnectTabsObserver();
-
   tabsObservedRoot = container;
-  tabsObserver = new MutationObserver(() => {
-    scheduleTabInjection(tabsObservedRoot);
-  });
-
-  try {
-    tabsObserver.observe(container, { childList: true, subtree: false });
-  } catch {
-    disconnectTabsObserver();
-  }
+  tabsObserver = new MutationObserver(() => scheduleTabInjection(tabsObservedRoot));
+  try { tabsObserver.observe(container, { childList: true, subtree: false }); } catch { disconnectTabsObserver(); }
 }
 
 function startTabsWatchdog() {
   if (tabsWatchdogJob !== -1) return;
   tabsWatchdogJob = setInterval(() => {
-    if (!isFollowingArea() || isActivationPath()) {
-      stopTabsWatchdog();
-      disconnectTabsObserver();
-      clearTabsCaches();
-      return;
-    }
+    if (!isFollowingArea() || isActivationPath()) { stopTabsWatchdog(); disconnectTabsObserver(); clearTabsCaches(); return; }
     maybeInjectTab(tabsObservedRoot || cachedTabsContainer);
     ensureTabsObserverAttached();
   }, 5000);
@@ -1740,79 +2868,126 @@ function stopTabsWatchdog() {
 }
 
 function ensureTabsWatchState() {
-  if (!isFollowingArea() || isActivationPath()) {
-    stopTabsWatchdog();
-    disconnectTabsObserver();
-    clearTabsCaches();
-    return;
-  }
+  if (!isFollowingArea() || isActivationPath()) { stopTabsWatchdog(); disconnectTabsObserver(); clearTabsCaches(); return; }
   startTabsWatchdog();
   ensureTabsObserverAttached();
   scheduleTabInjection(tabsObservedRoot || cachedTabsContainer);
 }
 
 // ---- Activation initialisation ----
+function showBootstrapStatus() {
+  if (!isActivationPath() || !activationReady) return;
+  const badge = document.getElementById('tl-stats');
+  if (!badge) return;
+  if (!fetchOpts?.url || !fetchOpts?.opts) {
+    badge.textContent = captureUnavailable
+      ? 'Capture unavailable — visit Following, then return or reload'
+      : 'Awaiting Twitch live-list capture';
+  } else if (lurkCycle.mode === 'idle') {
+    badge.textContent = 'Waiting for live detection';
+  }
+}
+
+function cancelActivationRetry() {
+  if (activationRetryTimer) clearTimeout(activationRetryTimer);
+  activationRetryTimer = 0;
+  if (captureWaitTimer) clearTimeout(captureWaitTimer);
+  captureWaitTimer = 0;
+}
+
 function maybeInitActivation() {
   if (!isActivationPath()) {
+    if (!activationActive && !activationInFlight) return;
+    activationActive = false;
+    activationReady = false;
+    captureUnavailable = false;
+    activationEpoch += 1;
+    cancelActivationRetry();
+    activationInFlight = null;
     stopDetectLoop();
+    resetLurkCycle();
     teardownAllStreams();
+    openingPaths.clear();
+    reopenCooldowns.clear();
+    detectSoonAfterBusy = false;
     unmountOverlay();
     disarmRefreshTimer();
     return;
   }
-
-  if (!fetchOpts?.url || !fetchOpts?.opts) return;
-
+  if (!activationActive) {
+    activationActive = true;
+    captureUnavailable = false;
+    activationEpoch += 1;
+    captureWaitTimer = setTimeout(() => {
+      captureWaitTimer = 0;
+      if (activationActive && (!fetchOpts?.url || !fetchOpts?.opts)) {
+        log('Still awaiting first FollowingLive_CurrentUser request; visit Following and return, or reload');
+        captureUnavailable = true;
+        showBootstrapStatus();
+      }
+    }, 30000);
+  }
+  const token = activationEpoch;
+  if (activationReady && !isUiPresent()) {
+    // Twitch may replace our overlay during an SPA rerender. Rebuild only
+    // the controls; never reset this route session or its acquisition history.
+    activationReady = false;
+  }
   if (isUiPresent()) {
+    activationReady = true;
     mountOverlay();
     armRefreshTimer();
-    startDetectLoop();
-    setTimeout(detect, 250);
-    return;
-  }
-
-  if (!document.body || !document.head) {
-    setTimeout(maybeInitActivation, 50);
-    return;
-  }
-
-  setupControls()
-    .then(() => {
+    if (fetchOpts?.url && fetchOpts?.opts && !prefs.detectPause) {
       startDetectLoop();
-      setTimeout(detect, 250);
+      requestDetectSoon();
+    } else showBootstrapStatus();
+    return;
+  }
+  if (activationInFlight) return;
+  if (!document.body || !document.head) {
+    if (!activationRetryTimer) activationRetryTimer = setTimeout(() => {
+      activationRetryTimer = 0;
+      if (token === activationEpoch) maybeInitActivation();
+    }, 50);
+    return;
+  }
+  // Assign the promise synchronously, so repeated route/capture callbacks cannot overlap setup.
+  activationInFlight = Promise.resolve().then(() => setupControls(token))
+    .then(() => {
+      if (token !== activationEpoch || !isActivationPath()) return;
+      activationReady = isUiPresent();
+      if (activationReady) {
+        showBootstrapStatus();
+        if (fetchOpts?.url && fetchOpts?.opts && !prefs.detectPause) {
+          startDetectLoop();
+          requestDetectSoon();
+        }
+      }
     })
-    .catch(e => log(`setupControls() failed: ${e?.message || String(e)}`));
+    .catch(e => log(`setupControls() failed: ${e?.message || String(e)}`, 'error'))
+    .finally(() => {
+      if (token !== activationEpoch) return;
+      activationInFlight = null;
+    });
 }
 
 // ---- Fetch interception ----
 const MAX_CAPTURE_BODY_CHARS = 250000;
-
 const FETCH_PROXY_STATE_KEY = '__tl_autolurk_fetch_proxy_state_v15';
 let localFetchProxyRef = null;
 
 function getFetchProxyState(uw) {
-  try {
-    return uw ? uw[FETCH_PROXY_STATE_KEY] : null;
-  } catch {
-    return null;
-  }
+  try { return uw ? uw[FETCH_PROXY_STATE_KEY] : null; } catch { return null; }
 }
 
 function setFetchProxyState(uw, state) {
-  try {
-    if (!uw) return;
-    uw[FETCH_PROXY_STATE_KEY] = state;
-  } catch {
-    /* noop */
-  }
+  try { if (uw) uw[FETCH_PROXY_STATE_KEY] = state; } catch { /* noop */ }
 }
 
 function captureAllowed() {
   const now = nowMs();
   if (!fetchOpts?.url || !fetchOpts?.opts) return true;
-
   if (fetchOpts._forceCaptureUntil && now < fetchOpts._forceCaptureUntil) return true;
-
   const age = now - Number(fetchOpts.capturedAt || 0);
   return age >= CAPTURE_TTL_MS;
 }
@@ -1835,9 +3010,7 @@ function tryCaptureLiveList({ pathOk, reqUrl, method, headersLike, bodyStr }) {
       opBody = Array.isArray(parsed)
         ? parsed.find(x => x?.operationName === 'FollowingLive_CurrentUser')
         : (parsed?.operationName === 'FollowingLive_CurrentUser' ? parsed : null);
-    } catch (e) {
-      log(`Body parse error: ${e?.message || String(e)}`);
-    }
+    } catch (e) { log(`Body parse error: ${e?.message || String(e)}`, 'error'); }
 
     if (!opBody) return;
 
@@ -1848,11 +3021,7 @@ function tryCaptureLiveList({ pathOk, reqUrl, method, headersLike, bodyStr }) {
     fetchOpts.opts = {
       method: 'POST',
       headers: plainHeaders,
-      body: JSON.stringify([{
-        operationName: opBody.operationName,
-        variables: forwardedVars,
-        extensions: opBody.extensions
-      }])
+      body: JSON.stringify([{ operationName: opBody.operationName, variables: forwardedVars, extensions: opBody.extensions }])
     };
 
     const hasAuth = !!plainHeaders.authorization;
@@ -1864,22 +3033,14 @@ function tryCaptureLiveList({ pathOk, reqUrl, method, headersLike, bodyStr }) {
     detectFailStreak = 0;
 
     setTimeout(maybeInitActivation, 0);
-  } catch (e) {
-    log(`Capture error: ${e?.message || String(e)}`);
-  }
+  } catch (e) { log(`Capture error: ${e?.message || String(e)}`, 'error'); }
 }
 
 function ensureFetchProxy() {
   const uw = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
-
   let curFetch = null;
-  try {
-    curFetch = uw?.fetch;
-  } catch {
-    return;
-  }
+  try { curFetch = uw?.fetch; } catch { return; }
   if (typeof curFetch !== 'function') return;
-
   if (localFetchProxyRef && curFetch === localFetchProxyRef) return;
 
   const st = getFetchProxyState(uw);
@@ -1889,28 +3050,16 @@ function ensureFetchProxy() {
   }
 
   const originalFetch = curFetch;
-
   try {
     const prox = new Proxy(originalFetch, {
       apply(target, thisArg, argList) {
         try {
           const [input, opts = {}] = argList;
-
           const pathOk = isFollowingArea();
           if (!pathOk) return target.apply(thisArg, argList);
-
-          const reqUrl = (typeof input === 'string')
-            ? input
-            : (input && typeof input.url === 'string' ? input.url : '');
-
-          if (!reqUrl || !reqUrl.includes('gql.twitch.tv')) {
-            return target.apply(thisArg, argList);
-          }
-
-          if (!captureAllowed()) {
-            return target.apply(thisArg, argList);
-          }
-
+          const reqUrl = (typeof input === 'string') ? input : (input && typeof input.url === 'string' ? input.url : '');
+          if (!reqUrl || !reqUrl.includes('gql.twitch.tv')) return target.apply(thisArg, argList);
+          if (!captureAllowed()) return target.apply(thisArg, argList);
           const method = opts?.method || (input && input.method) || 'GET';
           const headersLike = opts?.headers || (input && input.headers) || {};
 
@@ -1928,27 +3077,88 @@ function ensureFetchProxy() {
               if (cloned && typeof cloned.text === 'function') {
                 cloned.text().then(bodyStr => {
                   tryCaptureLiveList({ pathOk, reqUrl, method, headersLike, bodyStr });
-                }).catch(() => { /* noop */ });
+                }).catch(() => {});
               }
-            } catch {
-              /* noop */
-            }
+            } catch {}
           }
-        } catch (e) {
-          log(`Fetch proxy error: ${e?.message || String(e)}`);
-        }
-
+        } catch (e) { log(`Fetch proxy error: ${e?.message || String(e)}`, 'error'); }
         return target.apply(thisArg, argList);
       }
     });
 
     localFetchProxyRef = prox;
     setFetchProxyState(uw, { version: 15, proxy: prox, original: originalFetch });
-
     uw.fetch = prox;
-  } catch (e) {
-    log(`Failed to install fetch proxy: ${e?.message || String(e)}`);
+  } catch (e) { log(`Failed to install fetch proxy: ${e?.message || String(e)}`, 'error'); }
+}
+
+// ---- Shared route events ----
+function getRouteWindow() {
+  try {
+    return (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
+  } catch {
+    return window;
   }
+}
+
+function installSharedRouteBus() {
+  const target = getRouteWindow();
+  if (!target) return null;
+
+  try {
+    if (target[ROUTE_BUS_KEY]) return target;
+    target[ROUTE_BUS_KEY] = true;
+  } catch {
+    return target;
+  }
+
+  let pending = false;
+  const emitRouteChange = () => {
+    if (pending) return;
+    pending = true;
+
+    const run = () => {
+      pending = false;
+      try {
+        const EventCtor = target.Event || Event;
+        target.dispatchEvent(new EventCtor(ROUTE_CHANGE_EVENT));
+      } catch { /* noop */ }
+    };
+
+    if (typeof queueMicrotask === 'function') {
+      queueMicrotask(run);
+    } else {
+      setTimeout(run, 0);
+    }
+  };
+
+  const routeHistory = target.history;
+  for (const method of ['pushState', 'replaceState']) {
+    const original = routeHistory?.[method];
+    if (typeof original !== 'function' || original.__xenRouteBusWrapped) continue;
+
+    try {
+      const wrapped = function (...args) {
+        const ret = original.apply(this, args);
+        emitRouteChange();
+        return ret;
+      };
+
+      try {
+        Object.defineProperty(wrapped, '__xenRouteBusWrapped', { value: true });
+      } catch {
+        wrapped.__xenRouteBusWrapped = true;
+      }
+
+      routeHistory[method] = wrapped;
+    } catch { /* noop */ }
+  }
+
+  try {
+    target.addEventListener('popstate', emitRouteChange, true);
+  } catch { /* noop */ }
+
+  return target;
 }
 
 // ---- Route watchdog ----
@@ -1972,49 +3182,19 @@ function stopRouteWatchdog() {
 
 // ---- SPA navigation hooks ----
 function ensureNavHooks() {
-  let wrapped = false;
-
+  let routeWindow = null;
   try {
-    const uw = (typeof unsafeWindow !== 'undefined') ? unsafeWindow : window;
-
-    if (!popHookInstalled) {
-      try {
-        uw.addEventListener('popstate', () => setTimeout(handleRouteChange, 0), true);
-        popHookInstalled = true;
-      } catch {
-        // ignore
-      }
+    routeWindow = installSharedRouteBus();
+    if (routeWindow && !routeHookInstalled) {
+      routeWindow.addEventListener(ROUTE_CHANGE_EVENT, () => setTimeout(handleRouteChange, 0), true);
+      routeHookInstalled = true;
     }
-
-    const wrapHistory = (fnName) => {
-      const h = uw.history;
-      if (!h || typeof h[fnName] !== 'function') return false;
-      if (h[fnName]._tl_wrapped) return true;
-
-      const original = h[fnName];
-      const wrappedFn = function (...args) {
-        const ret = original.apply(this, args);
-        setTimeout(handleRouteChange, 0);
-        return ret;
-      };
-      wrappedFn._tl_wrapped = true;
-      h[fnName] = wrappedFn;
-      return true;
-    };
-
-    const a = wrapHistory('pushState');
-    const b = wrapHistory('replaceState');
-    wrapped = !!(a || b);
   } catch {
-    wrapped = false;
+    routeWindow = null;
   }
 
-  if (wrapped) {
-    stopRouteWatchdog();
-  } else {
-    startRouteWatchdog();
-    setTimeout(ensureNavHooks, 500);
-  }
+  if (routeWindow) stopRouteWatchdog();
+  else { startRouteWatchdog(); setTimeout(ensureNavHooks, 500); }
 }
 
 // ---- Bootstrap ----
