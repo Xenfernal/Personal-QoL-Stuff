@@ -1,374 +1,480 @@
 // ==UserScript==
 // @name         Twitch Auto Reload on Player Errors (God Mode)
 // @namespace    https://github.com/Xenfernal
-// @version      1.0
+// @version      1.0.1
 // @icon         https://static.twitchcdn.net/assets/favicon-32-e29e246c157142c94346.png
 // @description  Reload Twitch stream if any player error appears. Full feature set: GUI, retry counter, audio, notifications, logs, dark mode, draggable panel, and error history tracking. Improved script made originally by SNOOKEE.
 // @author       Xen
 // @match        https://www.twitch.tv/*
-// @grant        GM_registerMenuCommand
+// @grant        none
 // @homepageURL  https://github.com/Xenfernal/Personal-QoL-Stuff/tree/main/Userscripts
 // @downloadURL  https://github.com/Xenfernal/Personal-QoL-Stuff/raw/refs/heads/main/Userscripts/TWARoPE.user.js
 // @updateURL    https://github.com/Xenfernal/Personal-QoL-Stuff/raw/refs/heads/main/Userscripts/TWARoPE.user.js
+// @run-at       document-start
 // @license      MIT
 // ==/UserScript==
 
 (function () {
     'use strict';
 
-    const SETTINGS_KEY = 'twitchErrorReloadSettings_v5.3';
-    const LOGS_KEY = 'twitchErrorLogs_v5.3';
+    const START = 1500, SCAN = 150, WAIT = 1200, STABLE = 120000, WINDOW = 600000;
+    const MAX_ATTEMPTS = 6, MAX_PATHS = 64, MAX_NODES = 80, MAX_CHARS = 8000, MAX_SURFACES = 8;
+    const ROUTE_EVENT = 'xen:twitch-route-change', ROUTE_KEY = '__xen_twitch_route_bus_v1';
+    const LEGACY = 'twitchResettableErrorReloadState_v1', KEY = 'twitchResettableErrorReloadState_v2';
+    // One lock for the whole map: distinct path updates must not overwrite one another.
+    const LOCK = 'xen:twitch-player-reload:session-budget:v2';
+    const ROOT = '[data-a-target="video-player"],[data-test-selector="video-player__video-layout"],.video-player';
+    const CONTAINER = '[data-test-selector="video-player__video-container"],.video-player__container';
+    const OVERLAY = '.content-overlay-gate,.video-player__overlay';
+    const PLAYER = ROOT + ',' + CONTAINER;
+    const ATTRS = ['class', 'data-a-target', 'data-test-selector'];
+    const BLOCK_TEXT = 'script,style,template,button,[role="button"],[role="log"]';
+    const UNKNOWN = Object.freeze({ kind: 'UNKNOWN' });
+    const topLevel = window.top === window;
+    const guard = Symbol.for('xen.twitch-player-reload.instance');
+    if (window[guard]) return;
+    window[guard] = true;
 
-    // Define all Twitch player errors with their codes and messages
-    const TWITCH_ERRORS = [
-        {
-            code: 1000,
-            message: "The video download was cancelled. Please try again. (Error #1000)",
-            description: "Video Download Cancelled"
-        },
-        {
-            code: 2000,
-            message: "There was a network error. Please try again. (Error #2000)",
-            description: "Network Error"
-        },
-        {
-            code: 3000,
-            message: "Your browser encountered an error while decoding the video. (Error #3000)",
-            description: "Video Decoding Error"
-        },
-        {
-            code: 4000,
-            message: "This video is either unavailable or not supported in this browser. (Error #4000)",
-            description: "Video Unavailable/Unsupported"
-        },
-        {
-            code: 5000,
-            message: "This video is unavailable. (Error #5000)",
-            description: "Video Unavailable"
-        },
-        {
-            code: 5000,
-            message: "5000: Content not available",
-            description: "Content Not Available"
+    let path = location.pathname, epoch = 0, active = false, suspended = false;
+    let player = null, fence = null, pending = null, exhausted = null, stable = null;
+    let scanTimer = null, startTimer = null, discovery = null, playerWatch = null;
+    let lastMedia = null, warned = false;
+
+    function excluded(route = location.pathname) { return topLevel && route.startsWith('/directory/following/autolurk'); }
+    function cancel() { if (pending) clearTimeout(pending.timer); pending = null; }
+    function breakStable() { if (stable) clearTimeout(stable.timer); stable = null; }
+
+    function selectPlayer() {
+        const matches = [...document.querySelectorAll(PLAYER)];
+        const groups = matches.filter(node => !node.parentElement?.closest(PLAYER));
+        if (groups.length !== 1) return null;
+        const root = groups[0];
+        // Nested selector aliases are one group, but two distinct containers
+        // each containing media are not evidence of one active player.
+        const mediaContainers = new Set([...root.querySelectorAll('video')].map(v => v.closest(CONTAINER)).filter(Boolean));
+        return mediaContainers.size > 1 ? null : root;
+    }
+
+    function shown(node) {
+        for (let el = node; el; el = el.parentElement) {
+            if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+            const style = getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' ||
+                style.contentVisibility === 'hidden' || style.opacity === '0') return false;
         }
-    ];
-
-    const DEFAULT_SETTINGS = {
-        maxRetries: 5,
-        startDelayMs: 5000,
-        reloadDelayMs: 2000,
-        retryCount: 0,
-        darkMode: true,
-        enableAudio: true,
-        enableNotify: true,
-        // Individual error toggles - all enabled by default
-        enableError1000: true,
-        enableError2000: true,
-        enableError3000: true,
-        enableError4000: true,
-        enableError5000: true
-    };
-
-    let settings = loadSettings();
-    let logs = loadLogs();
-
-    function loadSettings() {
-        const saved = localStorage.getItem(SETTINGS_KEY);
-        return saved ? JSON.parse(saved) : { ...DEFAULT_SETTINGS };
+        return true;
     }
 
-    function saveSettings() {
-        localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
-    }
-
-    function loadLogs() {
-        const saved = localStorage.getItem(LOGS_KEY);
-        return saved ? JSON.parse(saved) : [];
-    }
-
-    function saveLogs() {
-        localStorage.setItem(LOGS_KEY, JSON.stringify(logs));
-    }
-
-    function logEvent(msg) {
-        const time = new Date().toLocaleTimeString();
-        const entry = `[${time}] ${msg}`;
-        logs.push(entry);
-        if (logs.length > 50) logs.shift(); // Keep last 50
-        saveLogs();
-        updateLogPanel();
-    }
-
-    function playAlertSound() {
-        if (!settings.enableAudio) return;
-        const beep = new Audio("https://notificationsounds.com/storage/sounds/file-sounds-1153-pristine.mp3");
-        beep.volume = 0.5;
-        beep.play().catch(e => console.log('Audio play failed:', e));
-    }
-
-    function showToast(message, success = true) {
-        if (!settings.enableNotify) return;
-        const toast = document.createElement('div');
-        toast.innerText = message;
-        toast.style.position = 'fixed';
-        toast.style.bottom = '20px';
-        toast.style.left = '50%';
-        toast.style.transform = 'translateX(-50%)';
-        toast.style.background = success ? '#28a745' : '#dc3545';
-        toast.style.color = 'white';
-        toast.style.padding = '10px 16px';
-        toast.style.borderRadius = '5px';
-        toast.style.zIndex = 9999;
-        toast.style.boxShadow = '0 4px 10px rgba(0,0,0,0.3)';
-        document.body.appendChild(toast);
-        setTimeout(() => toast.remove(), 4000);
-    }
-
-    function updateLogPanel() {
-        const panel = document.getElementById('log-panel');
-        if (panel) {
-            panel.innerHTML = '<strong>📜 Error History:</strong><br>' + logs.slice().reverse().map(l => `<div style='margin:2px 0'>${l}</div>`).join('');
-        }
-    }
-
-    // Global function to toggle UI visibility
-    function toggleUI() {
-        const panel = document.getElementById('twitch-reload-ui');
-        if (panel) {
-            // Toggle visibility
-            const isCurrentlyVisible = panel.style.display !== 'none';
-            panel.style.display = isCurrentlyVisible ? 'none' : 'block';
-            showToast(`Control Panel ${isCurrentlyVisible ? 'hidden' : 'shown'}`, true);
-        } else {
-            // Create UI if it doesn't exist
-            createUI();
-            showToast('Control Panel shown', true);
-        }
-    }
-
-    function createUI() {
-        // Check if UI already exists to avoid duplicates
-        if (document.getElementById('twitch-reload-ui')) return;
-
-        const container = document.createElement('div');
-        container.id = 'twitch-reload-ui';
-        container.style.position = 'fixed';
-        container.style.top = '20px';
-        container.style.right = '20px';
-        container.style.zIndex = '9999';
-        container.style.padding = '10px';
-        container.style.borderRadius = '8px';
-        container.style.boxShadow = '0 4px 12px rgba(0, 0, 0, 0.3)';
-        container.style.fontFamily = 'Arial, sans-serif';
-        container.style.width = '320px';
-        container.style.maxWidth = '90vw';
-        container.style.cursor = 'move';
-        applyTheme(container);
-
-        let offsetX = 0, offsetY = 0, isDragging = false;
-
-        container.addEventListener('mousedown', function(e) {
-            isDragging = true;
-            offsetX = e.clientX - container.getBoundingClientRect().left;
-            offsetY = e.clientY - container.getBoundingClientRect().top;
-        });
-        document.addEventListener('mouseup', () => isDragging = false);
-        document.addEventListener('mousemove', function(e) {
-            if (isDragging) {
-                container.style.left = (e.clientX - offsetX) + 'px';
-                container.style.top = (e.clientY - offsetY) + 'px';
-                container.style.right = 'auto';
+    function inspect(root) {
+        if (!root?.isConnected || !shown(root)) return UNKNOWN;
+        const overlays = [...root.querySelectorAll(OVERLAY)].filter(el => !el.parentElement?.closest(OVERLAY) ||
+            !root.contains(el.parentElement.closest(OVERLAY)));
+        const surfaces = overlays.length ? overlays : [root.matches(CONTAINER) ? root : root.querySelector(CONTAINER) || root];
+        if (surfaces.length > MAX_SURFACES) return UNKNOWN;
+        let chars = 0, nodes = 0, found = null;
+        for (const surface of surfaces) {
+            if (!shown(surface)) continue;
+            const walker = document.createTreeWalker(surface, NodeFilter.SHOW_TEXT);
+            let joined = '';
+            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                if (++nodes > MAX_NODES) return UNKNOWN;
+                const parent = node.parentElement;
+                if (!parent || parent.closest(BLOCK_TEXT) || !shown(parent)) {
+                    // An excluded run cannot complete an adjacent partial code.
+                    if (joined && !joined.endsWith('\u0000')) joined += '\u0000';
+                    continue;
+                }
+                const value = node.nodeValue || '';
+                if (chars + value.length > MAX_CHARS) return UNKNOWN;
+                chars += value.length;
+                joined += value;
             }
-        });
-
-        const title = document.createElement('div');
-        title.innerText = '⚙️ Twitch Auto Reload';
-        title.style.fontWeight = 'bold';
-        title.style.marginBottom = '10px';
-
-        const counter = document.createElement('div');
-        counter.id = 'retry-counter';
-        counter.innerText = `Retries: ${settings.retryCount}/${settings.maxRetries}`;
-        counter.style.marginBottom = '10px';
-
-        function createSetting(labelText, type, settingKey, extra = {}) {
-            const wrapper = document.createElement('div');
-            wrapper.style.margin = '5px 0';
-
-            const label = document.createElement('label');
-            label.innerText = labelText;
-            label.style.display = 'block';
-            label.style.marginBottom = '2px';
-
-            let input;
-            if (type === 'checkbox') {
-                input = document.createElement('input');
-                input.type = 'checkbox';
-                input.checked = settings[settingKey];
-                input.onchange = () => {
-                    settings[settingKey] = input.checked;
-                    saveSettings();
-                    if (settingKey === 'darkMode') applyTheme(container);
-                };
-            } else {
-                input = document.createElement('input');
-                input.type = 'number';
-                input.value = settings[settingKey];
-                input.min = extra.min || 0;
-                input.style.width = '100%';
-                input.onchange = () => {
-                    settings[settingKey] = parseInt(input.value);
-                    saveSettings();
-                    updateRetryDisplay();
-                };
+            for (const match of joined.matchAll(/(?:\berror\s*#?\s*|#\s*|\(\s*)(1000|2000|3000)\b/gi)) {
+                if (found && (found.code !== match[1] || found.surface !== surface)) return UNKNOWN;
+                found = {kind: 'ERROR', root, surface, code: match[1]};
             }
-
-            wrapper.appendChild(label);
-            wrapper.appendChild(input);
-            return wrapper;
         }
+        return found || {kind: 'CLEAR', root};
+    }
 
-        // Create error-specific toggles
-        const errorToggles = document.createElement('div');
-        errorToggles.style.marginTop = '10px';
-        errorToggles.style.paddingTop = '10px';
-        errorToggles.style.borderTop = '1px solid #555';
+    function inspectOwned(root) {
+        const result = inspect(root);
+        if (!fence) return result;
+        const proof = fence.proof;
+        if (!proof || proof.root !== root || !root.contains(proof.video)) return UNKNOWN;
+        if (result.kind === 'CLEAR') fence.retained = null;
+        const retained = fence.retained;
+        return result.kind === 'ERROR' && retained && result.code === retained.code &&
+            (result.root === retained.root || result.surface === retained.surface) ? UNKNOWN : result;
+    }
 
-        const errorTitle = document.createElement('div');
-        errorTitle.innerText = '🛑 Error Detection:';
-        errorTitle.style.fontWeight = 'bold';
-        errorTitle.style.marginBottom = '5px';
-        errorToggles.appendChild(errorTitle);
+    function same(a, b) {
+        return a?.kind === 'ERROR' && b?.kind === 'ERROR' &&
+            a.root === b.root && a.surface === b.surface && a.code === b.code;
+    }
 
-        // Add toggle for each error type
-        errorToggles.appendChild(createSetting('Error #1000 (Video Download)', 'checkbox', 'enableError1000'));
-        errorToggles.appendChild(createSetting('Error #2000 (Network)', 'checkbox', 'enableError2000'));
-        errorToggles.appendChild(createSetting('Error #3000 (Decoding)', 'checkbox', 'enableError3000'));
-        errorToggles.appendChild(createSetting('Error #4000 (Unsupported)', 'checkbox', 'enableError4000'));
-        errorToggles.appendChild(createSetting('Error #5000 (Unavailable)', 'checkbox', 'enableError5000'));
+    function mediaSource(video) { return video?.srcObject || video?.currentSrc || ''; }
 
-        const retryBtn = document.createElement('button');
-        retryBtn.innerText = '🔁 Retry Now';
-        retryBtn.onclick = () => {
-            showToast('Manual Reload', true);
-            logEvent('Manual reload triggered.');
+    function detectRoute() {
+        const next = location.pathname;
+        if (next === path) return;
+        // Before monitoring starts (or while excluded), there may be no observed player yet.
+        const priorRoot = player ?? ((!active || excluded(path)) ? selectPlayer() : null);
+        const prior = inspect(priorRoot);
+        const previousVideo = lastMedia?.video || priorRoot?.querySelector('video');
+        fence = {previousRoot: priorRoot, previousVideo, previousSrc: lastMedia?.source || mediaSource(previousVideo),
+            emptied: null, proof: null, retained: prior.kind === 'ERROR' ? prior : fence?.retained ?? null};
+        path = next;
+        ++epoch;
+        cancel();
+        breakStable();
+        exhausted = null;
+        lastMedia = null;
+        if (excluded()) stop(!active);
+        else if (!discovery && active && !suspended) start();
+        else queueScan();
+    }
+
+    function onMedia(event) {
+        // Record ownership during startup, but queueScan still waits for activation.
+        if (suspended || excluded()) return;
+        detectRoute();
+        const video = event.target;
+        const root = selectPlayer();
+        if (video?.localName !== 'video' || !root?.contains(video)) return;
+        const source = mediaSource(video);
+        if (!fence) {
+            if (event.type !== 'emptied' && source) lastMedia = {video, source};
+            return;
+        }
+        if (event.type === 'emptied') {
+            fence.emptied = video;
+            if (fence.proof?.video === video) {
+                fence.proof = null;
+                cancel();
+                breakStable();
+                queueScan();
+            }
+            return;
+        }
+        if (!source) return;
+        const replacement = root !== fence.previousRoot && video !== fence.previousVideo &&
+            !fence.previousRoot?.isConnected && !fence.previousVideo?.isConnected;
+        const changed = source !== fence.previousSrc &&
+            (video !== fence.previousVideo || fence.emptied === video);
+        // A fresh lifecycle on a distinct mounted player can use the same
+        // URL. A reused element needs a new object/URL and an emptied event.
+        if (!replacement && !changed) return;
+        fence.proof = {root, video};
+        lastMedia = {video, source};
+        queueScan();
+    }
+
+    function warn() {
+        if (!warned) {
+            warned = true;
+            console.warn('[Twitch Auto Reload 1.0.1] Retry accounting unavailable; automatic reload suppressed.');
+        }
+    }
+
+    function recordOK(entry, now) {
+        return entry && Number.isInteger(entry.count) && entry.count >= 0 && entry.count <= MAX_ATTEMPTS &&
+            Number.isFinite(entry.firstAt) && entry.firstAt >= 0 && entry.firstAt <= now;
+    }
+
+    function readBook(now) {
+        const raw = sessionStorage.getItem(KEY);
+        if (raw !== null) {
+            const book = JSON.parse(raw);
+            if (!book || book.version !== 2 || book.legacyDecided !== true || !book.paths ||
+                typeof book.paths !== 'object' || Array.isArray(book.paths)) throw Error('Invalid stored budget');
+            for (const [route, record] of Object.entries(book.paths)) {
+                if (!route.startsWith('/') || !recordOK(record, now) || typeof record.shared !== 'boolean') throw Error('Invalid budget record');
+                if (now - record.firstAt >= WINDOW) delete book.paths[route];
+            }
+            if (Object.keys(book.paths).length > MAX_PATHS) throw Error('Invalid budget size');
+            return book;
+        }
+        const book = {version: 2, legacyDecided: true, paths: {}};
+        const source = sessionStorage.getItem(LEGACY);
+        if (source !== null) {
+            const old = JSON.parse(source);
+            if (!recordOK(old, now) || typeof old.path !== 'string' || !old.path.startsWith('/')) throw Error('Invalid legacy budget');
+            // Legacy had no writer identity. Assume it might be shared unless
+            // the current top-level document can conservatively prove exclusivity.
+            if (now - old.firstAt < WINDOW) book.paths[old.path] = {count: old.count, firstAt: old.firstAt, shared: old.path !== path || !exclusive()};
+        }
+        return book;
+    }
+
+    function writeBook(book) {
+        const value = JSON.stringify(book);
+        sessionStorage.setItem(KEY, value);
+        if (sessionStorage.getItem(KEY) !== value) throw Error('Retry budget did not persist');
+    }
+
+    function exclusive() { return topLevel && window.frames.length === 0; }
+
+    function locked(fn) {
+        try {
+            if (typeof navigator.locks?.request !== 'function') { warn(); return; }
+            Promise.resolve(navigator.locks.request(LOCK, () => {
+                try { fn(); } catch { warn(); }
+            })).catch(warn);
+        } catch { warn(); }
+    }
+
+    function startStable(signal) {
+        if (!exclusive()) {
+            breakStable();
+            return;
+        }
+        if (stable?.root === signal.root && stable.epoch === epoch) return;
+        breakStable();
+        const token = {root:signal.root, epoch, path, timer:null};
+        stable = token;
+        token.timer = setTimeout(() => {
+            locked(() => {
+                if (stable !== token || !active || suspended || excluded() || !exclusive() ||
+                    epoch !== token.epoch || location.pathname !== token.path ||
+                    selectPlayer() !== token.root || inspectOwned(token.root).kind !== 'CLEAR') {
+                    if (stable === token) breakStable();
+                    return;
+                }
+                const book = readBook(Date.now());
+                if (!book.paths[path]?.shared) {
+                    delete book.paths[path];
+                    // Keep the legacy import receipt even after a healthy reset.
+                    writeBook(book);
+                }
+            });
+        }, STABLE);
+    }
+
+    function commit(token) {
+        locked(() => {
+            if (pending !== token || !active || suspended || excluded() ||
+                epoch !== token.epoch || location.pathname !== token.path) return;
+            let ownerActive = true;
+            if (!topLevel) {
+                try {
+                    const host = window.frameElement;
+                    if (host && (!host.isConnected || host.contentWindow !== window || host.contentDocument !== document)) ownerActive = false;
+                } catch { ownerActive = false; }
+            }
+            const root = ownerActive ? selectPlayer() : null;
+            const signal = inspectOwned(root);
+            if (!same(signal, token.signal)) { cancel(); queueScan(); return; }
+            const now = Date.now(), current = token.path;
+            const book = readBook(now);
+            const record = book.paths[current] || {count: 0, firstAt: now, shared: !exclusive()};
+            if (record.count >= MAX_ATTEMPTS) { exhausted = signal; cancel(); return; }
+            if (!book.paths[current] && Object.keys(book.paths).length >= MAX_PATHS) { cancel(); warn(); return; }
+            book.paths[current] = {count: record.count + 1, firstAt: record.firstAt, shared: record.shared || !exclusive()};
+            writeBook(book);
+            cancel();
+            stop();
             location.reload();
-        };
-
-        const closeBtn = document.createElement('button');
-        closeBtn.innerText = '❌ Close Panel';
-        closeBtn.onclick = () => {
-            container.style.display = 'none';
-            showToast('Control Panel hidden', true);
-        };
-        closeBtn.style.marginTop = '5px';
-
-        const logPanel = document.createElement('div');
-        logPanel.id = 'log-panel';
-        logPanel.style.marginTop = '10px';
-        logPanel.style.maxHeight = '120px';
-        logPanel.style.overflowY = 'auto';
-        logPanel.style.fontSize = '12px';
-
-        container.appendChild(title);
-        container.appendChild(counter);
-        container.appendChild(createSetting('Max Retries', 'number', 'maxRetries'));
-        container.appendChild(createSetting('Start Delay (ms)', 'number', 'startDelayMs'));
-        container.appendChild(createSetting('Reload Delay (ms)', 'number', 'reloadDelayMs'));
-        container.appendChild(createSetting('Enable Audio', 'checkbox', 'enableAudio'));
-        container.appendChild(createSetting('Enable Notify', 'checkbox', 'enableNotify'));
-        container.appendChild(createSetting('Dark Mode', 'checkbox', 'darkMode'));
-        container.appendChild(errorToggles);
-        container.appendChild(retryBtn);
-        container.appendChild(closeBtn);
-        container.appendChild(logPanel);
-        document.body.appendChild(container);
-        updateLogPanel();
-    }
-
-    function applyTheme(container) {
-        const isDark = settings.darkMode;
-        container.style.backgroundColor = isDark ? '#1f1f23' : '#f4f4f4';
-        container.style.color = isDark ? '#f4f4f4' : '#1f1f23';
-
-        const inputs = container.querySelectorAll('input');
-        inputs.forEach(input => {
-            input.style.backgroundColor = isDark ? '#333' : '#fff';
-            input.style.color = isDark ? '#f4f4f4' : '#1f1f23';
-        });
-        const buttons = container.querySelectorAll('button');
-        buttons.forEach(btn => {
-            btn.style.width = '100%';
-            btn.style.padding = '8px';
-            btn.style.marginTop = '10px';
-            btn.style.backgroundColor = isDark ? '#9147ff' : '#e6e6e6';
-            btn.style.color = isDark ? 'white' : 'black';
-            btn.style.border = 'none';
-            btn.style.borderRadius = '5px';
-            btn.style.cursor = 'pointer';
         });
     }
 
-    function updateRetryDisplay() {
-        const counter = document.getElementById('retry-counter');
-        if (counter) counter.innerText = `Retries: ${settings.retryCount}/${settings.maxRetries}`;
+    function arm(signal) {
+        if (same(exhausted, signal) || same(pending?.signal, signal)) return;
+        cancel();
+        const token = {signal, epoch, path, timer:null};
+        pending = token;
+        token.timer = setTimeout(() => commit(token), WAIT);
     }
 
-    function detectPlayerError() {
-        const bodyText = document.body.innerText;
-
-        for (const error of TWITCH_ERRORS) {
-            // Check if this error type is enabled and if the message is found
-            const errorEnabled = settings[`enableError${error.code}`];
-            if (errorEnabled && bodyText.includes(error.message)) {
-                return error;
-            }
-        }
-        return null;
+    function queueScan() {
+        if (!active || suspended || excluded() || scanTimer !== null) return;
+        scanTimer = setTimeout(scan, SCAN);
     }
 
-    function observeError() {
-        const observer = new MutationObserver(() => {
-            const detectedError = detectPlayerError();
-            if (detectedError) {
-                if (settings.retryCount < settings.maxRetries) {
-                    settings.retryCount++;
-                    saveSettings();
-                    updateRetryDisplay();
-                    playAlertSound();
-                    showToast(`Reloading due to ${detectedError.description}...`, true);
-                    logEvent(`Auto reload: ${detectedError.description} (Error #${detectedError.code})`);
-                    setTimeout(() => location.reload(), settings.reloadDelayMs);
-                } else {
-                    showToast('Retry limit reached. Not reloading.', false);
-                    logEvent(`Retry limit reached for ${detectedError.description}. No reload.`);
+    function scan() {
+        scanTimer = null;
+        if (!active || suspended || excluded()) return;
+        detectRoute();
+        const root = selectPlayer();
+        if (root !== player) {
+            cancel();
+            breakStable();
+            playerWatch?.disconnect();
+            player = root;
+            if (root) {
+                playerWatch = new MutationObserver(records => { invalidateRemoval(records); queueScan(); });
+                playerWatch.observe(root, {subtree:true,childList:true,characterData:true,attributes:true,
+                    attributeFilter:[...ATTRS,'style','hidden','aria-hidden']});
+                for (let el = root.parentElement; el; el = el.parentElement) {
+                    playerWatch.observe(el, {attributes:true,attributeFilter:['class','style','hidden','aria-hidden']});
                 }
             }
-        });
-
-        observer.observe(document.body, {
-            childList: true,
-            subtree: true,
-            characterData: true
-        });
-
-        logEvent(`Observer started. Monitoring ${TWITCH_ERRORS.length} error types.`);
+        }
+        if (!fence && root) {
+            const v = root.querySelector('video');
+            if (mediaSource(v)) lastMedia = {video:v,source:mediaSource(v)};
+        }
+        const result = inspectOwned(root);
+        if (result.kind === 'CLEAR') {
+            cancel();
+            exhausted = null;
+            startStable(result);
+        } else {
+            breakStable();
+            if (result.kind === 'ERROR') arm(result);
+            else cancel();
+        }
     }
 
-    // Tampermonkey menu command to toggle the UI
-    GM_registerMenuCommand("Toggle Twitch Reload Panel", toggleUI);
+    function relevant(node) { return node.nodeType === Node.ELEMENT_NODE && (node.matches(PLAYER) || !!node.querySelector(PLAYER)); }
+    function wasPlayerAttribute(record) {
+        const value = record.oldValue || '';
+        if (record.attributeName === 'class') return /(?:^|\s)(?:video-player|video-player__container)(?:\s|$)/.test(value);
+        return record.attributeName === 'data-a-target' ? value === 'video-player'
+            : value === 'video-player__video-layout' || value === 'video-player__video-container';
+    }
 
-    // Toggle UI with F2 key
-    document.addEventListener('keydown', (e) => {
-        if (e.key === 'F2') {
-            toggleUI();
+    function invalidateRemoval(records) {
+        const targets = [pending?.signal.root, pending?.signal.surface, stable?.root,
+            fence?.proof?.root, fence?.proof?.video].filter(Boolean);
+        if (!targets.length) return;
+        for (const record of records) {
+            if (record.type !== 'childList') continue;
+            for (const removed of record.removedNodes) {
+                const contains = target => target && (removed === target || removed.contains(target));
+                if (contains(pending?.signal.root) || contains(pending?.signal.surface)) cancel();
+                if (contains(stable?.root)) breakStable();
+                if (contains(fence?.proof?.root) || contains(fence?.proof?.video)) {
+                    fence.proof = null;
+                    cancel();
+                    breakStable();
+                }
+            }
         }
-    });
+    }
 
-    // Initialize observer on page load without creating UI
-    window.addEventListener('load', () => {
-        setTimeout(() => {
-            observeError();
-        }, settings.startDelayMs);
+    function discover(records) {
+        invalidateRemoval(records);
+        if (player && !player.isConnected) { queueScan(); return; }
+        for (const r of records) {
+            if (r.type === 'attributes' ? r.target === player || r.target.matches(PLAYER) || wasPlayerAttribute(r)
+                : [...r.addedNodes,...r.removedNodes].some(relevant)) { queueScan(); return; }
+        }
+    }
+
+    function stop(keepStartup = false) {
+        clearTimeout(scanTimer); scanTimer = null;
+        // Reaching the excluded page must not cancel initial activation for the document.
+        if (!keepStartup) { clearTimeout(startTimer); startTimer = null; }
+        cancel(); breakStable();
+        playerWatch?.disconnect(); playerWatch = null;
+        discovery?.disconnect(); discovery = null;
+        player = null;
+    }
+
+    function start() {
+        if (suspended || excluded() || discovery) return;
+        if (!document.body) {
+            if (startTimer === null) startTimer = setTimeout(() => { startTimer = null; start(); }, 250);
+            return;
+        }
+        discovery = new MutationObserver(discover);
+        discovery.observe(document.body,{childList:true,subtree:true,attributes:true,attributeOldValue:true,attributeFilter:ATTRS});
+        scan();
+    }
+
+    function installSharedRouteBus() {
+        const target = window;
+
+        try {
+            if (target[ROUTE_KEY]) return;
+            target[ROUTE_KEY] = true;
+        } catch {
+            return;
+        }
+
+        let pending = false;
+        const emitRouteChange = () => {
+            if (pending) return;
+            pending = true;
+
+            const run = () => {
+                pending = false;
+                try {
+                    const EventCtor = target.Event || Event;
+                    target.dispatchEvent(new EventCtor(ROUTE_EVENT));
+                } catch {
+                    // best-effort
+                }
+            };
+
+            if (typeof queueMicrotask === 'function') {
+                queueMicrotask(run);
+            } else {
+                setTimeout(run, 0);
+            }
+        };
+
+        const routeHistory = target.history;
+        for (const method of ['pushState', 'replaceState']) {
+            const original = routeHistory?.[method];
+            if (typeof original !== 'function' || original.__xenRouteBusWrapped) continue;
+
+            try {
+                const wrapped = function (...args) {
+                    const result = original.apply(this, args);
+                    emitRouteChange();
+                    return result;
+                };
+
+                try {
+                    Object.defineProperty(wrapped, '__xenRouteBusWrapped', { value: true });
+                } catch {
+                    wrapped.__xenRouteBusWrapped = true;
+                }
+
+                routeHistory[method] = wrapped;
+            } catch {
+                // Keep popstate coverage if history methods cannot be wrapped.
+            }
+        }
+
+        try {
+            target.addEventListener('popstate', emitRouteChange, true);
+        } catch {
+            // best-effort
+        }
+    }
+
+    installSharedRouteBus();
+    for (const method of ['pushState','replaceState']) {
+        const previous = history[method];
+        if (typeof previous !== 'function') continue;
+        const wrapper = function (...args) {
+            const result = previous.apply(this,args);
+            detectRoute();
+            return result;
+        };
+        try {
+            if (previous.__xenRouteBusWrapped) Object.defineProperty(wrapper,'__xenRouteBusWrapped',{value:true});
+            history[method] = wrapper;
+        } catch { /* The route event and final pathname guard still apply. */ }
+    }
+    window.addEventListener('popstate',detectRoute,true);
+    window.addEventListener(ROUTE_EVENT,detectRoute,true);
+    document.addEventListener('emptied',onMedia,true);
+    document.addEventListener('loadstart',onMedia,true);
+    document.addEventListener('loadedmetadata',onMedia,true);
+    window.addEventListener('pagehide',() => { suspended = true; ++epoch; stop(); });
+    window.addEventListener('pageshow',event => {
+        if (!event.persisted) return;
+        suspended = false;
+        if (location.pathname !== path) detectRoute();
+        if (!active) scheduleStart();
+        else start();
     });
+    function scheduleStart() {
+        if (startTimer === null) startTimer = setTimeout(() => { startTimer = null; active = true; start(); }, START);
+    }
+    scheduleStart();
 })();
