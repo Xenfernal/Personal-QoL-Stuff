@@ -2,6 +2,7 @@
 // @name         Twitch - Skip Sontent Warnings
 // @namespace    Xen
 // @version      1.5
+// @icon         https://static.twitchcdn.net/assets/favicon-32-e29e246c157142c94346.png
 // @description  Improved. Reduce repeat notices for selected ordinary Twitch content classifications without hiding player controls. Original by CommanderRoot.
 // @author       Xen
 // @match        https://www.twitch.tv/*
