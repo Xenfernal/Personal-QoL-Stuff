@@ -1,6 +1,7 @@
 // ==UserScript==
 // @name         Twitch - Skip Content Warnings
 // @namespace    Xen
+// @namespace    https://github.com/Xenfernal
 // @version      1.5.1
 // @icon         https://static.twitchcdn.net/assets/favicon-32-e29e246c157142c94346.png
 // @description  Improved. Reduce repeat notices for selected ordinary Twitch content classifications without hiding player controls. Original by CommanderRoot.
