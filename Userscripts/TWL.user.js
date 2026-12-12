@@ -3,7 +3,7 @@
 // @description Automatically lurk on Twitch channels you prefer to follow. Based on Twitching Lurkist userscript by Xspeed.
 // @author      Xen
 // @namespace   https://github.com/Xenfernal
-// @version     3.0
+// @version     3.0.1
 // @icon        https://static.twitchcdn.net/assets/favicon-32-e29e246c157142c94346.png
 // @match       *://www.twitch.tv/*
 // @grant       GM.getValue
@@ -64,6 +64,7 @@ const DETECT_SOON_MIN_MS = 3000;
 const OPENING_TTL_MS = 45000;
 const REOPEN_COOLDOWN_MS = 30000;
 const RAID_REOPEN_COOLDOWN_MS = 120000;
+const DEPARTURE_CONFIRM_MS = 10000;
 const THEATRE_SYNC_INTERVAL_MS = 1500;
 
 let refreshJob = -1;
@@ -311,6 +312,54 @@ function getFrameCurrentPath(sf) {
   return current || sf.currentPath || '';
 }
 
+// C-02: positive observation of a readable Twitch page that is not a channel
+// (root or a known non-channel section). Everything else is a channel or unknown.
+function observeFrameLocation(sf) {
+  const doc = safeFrameDoc(sf);
+  if (!doc) return { kind: 'unknown' };
+  try {
+    const href = String(doc.location?.href || '');
+    const u = new URL(href);
+    if (!/^https?:$/.test(u.protocol) || u.origin !== location.origin) return { kind: 'unknown' };
+    const seg = ((u.pathname || '').split('/').filter(Boolean)[0] || '').toLowerCase();
+    if (!seg || NON_CHANNEL_ROOTS.has(seg)) {
+      // A document without a standard load state cannot be characterised: ambiguous.
+      if (!['loading', 'interactive', 'complete'].includes(doc.readyState)) return { kind: 'unknown' };
+      return { kind: 'non-channel', loaded: doc.readyState === 'complete' };
+    }
+    const path = channelPathFromLocation(href);
+    return path ? { kind: 'channel', path } : { kind: 'unknown' };
+  } catch {
+    return { kind: 'unknown' };
+  }
+}
+function frameShowsNonChannel(sf) {
+  return !!sf && observeFrameLocation(sf).kind === 'non-channel';
+}
+// Evidence is scoped to the frame's current assignment. Departure is confirmed
+// only by a loaded observation at least DEPARTURE_CONFIRM_MS after the first;
+// any channel or unknown observation clears it. Returns none|pending|confirmed.
+function noteFrameDeparture(sf) {
+  const obs = observeFrameLocation(sf);
+  const assigned = getFrameAssignedPath(sf);
+  if (obs.kind !== 'non-channel' || !assigned) {
+    if (sf) sf.departure = null;
+    return 'none';
+  }
+  const now = nowMs();
+  const d = sf.departure;
+  if (!d || d.path !== assigned) {
+    sf.departure = { path: assigned, firstAt: now, dueAt: now + DEPARTURE_CONFIRM_MS };
+    return 'pending';
+  }
+  if (obs.loaded && now - d.firstAt >= DEPARTURE_CONFIRM_MS) return 'confirmed';
+  d.dueAt = now < d.firstAt + DEPARTURE_CONFIRM_MS ? d.firstAt + DEPARTURE_CONFIRM_MS : now + DEPARTURE_CONFIRM_MS;
+  return 'pending';
+}
+function departureWaitMs(sf) {
+  return Math.max(0, (sf?.departure?.dueAt || 0) - nowMs());
+}
+
 function markPathOpening(path) {
   const p = channelPathFromName(path);
   if (p) openingPaths.set(p, nowMs() + OPENING_TTL_MS);
@@ -412,11 +461,11 @@ function isSessionExcluded(path) {
 
 function createChannelCycleState(path) {
   return {
-    path, name: channelNameFromPath(path), state: 'pending', selected: true,
+    path, state: 'pending', selected: true,
     acquisitionStartedAt: null, completedAt: null,
     timerId: 0, frame: null, lastKnownLive: true, skipReason: null,
-    attemptCount: 0, progressMs: 0,
-    validity: 'indeterminate', observedLoad: false, steadyRetryAfter: null
+    attemptCount: 0,
+    observedLoad: false, steadyRetryAfter: null
   };
 }
 
@@ -481,6 +530,13 @@ function findStreamFrameByPath(path) {
   const wanted = channelPathFromName(path);
   return wanted ? streamFrames.find(sf => getFrameAssignedPath(sf) === wanted) || null : null;
 }
+// A channel's state pointer is actionable only while it names a live registered
+// frame still assigned to that channel; otherwise use the live lookup (C-01).
+function resolveOwnedFrame(path, preferredFrame = null) {
+  if (preferredFrame && preferredFrame.frame && streamFrames.includes(preferredFrame) &&
+      getFrameAssignedPath(preferredFrame) === path) return preferredFrame;
+  return findStreamFrameByPath(path);
+}
 function orderSelectedPaths(paths) {
   return orderEligiblePaths(paths);
 }
@@ -519,6 +575,7 @@ function prepareThreeChannelCompanionHandoff(previous) {
       new Set(previous.newPaths).size !== 2) return null;
   const completed = previous.newPaths;
   const states = completed.map(path => lurkCycle.channelStates.get(path));
+  const retained = orderEligiblePaths(completed)[0];
   if (completed.some((path, i) => {
     const s = states[i];
     return !lurkCycle.selectedPaths.includes(path) || !lurkCycle.latestLiveSet.has(path) ||
@@ -526,7 +583,7 @@ function prepareThreeChannelCompanionHandoff(previous) {
       typeof s.completedAt !== 'number' || s.timerId || !s.frame ||
       !streamFrames.includes(s.frame) || getFrameAssignedPath(s.frame) !== path ||
       (getFrameCurrentPath(s.frame) && getFrameCurrentPath(s.frame) !== path) ||
-      s.frame.container?.isConnected === false;
+      (path !== retained && frameShowsNonChannel(s.frame)) || s.frame.container?.isConnected === false;
   }) || states[0].frame === states[1].frame) return null;
   const pending = lurkCycle.selectedPaths.filter(path => lurkCycle.channelStates.get(path)?.state === 'pending');
   if (pending.length !== 1 || lurkCycle.selectedPaths.some(path => lurkCycle.channelStates.get(path)?.state === 'active')) return null;
@@ -534,7 +591,12 @@ function prepareThreeChannelCompanionHandoff(previous) {
   if (!lurkCycle.latestLiveSet.has(pending[0]) || !pendingState?.selected ||
       isSessionExcluded(pending[0]) || isPathCoolingDown(pending[0]) ||
       (pendingState.retryAfter || 0) > nowMs() || pendingState.attemptCount >= 3) return null;
-  return { retained: orderEligiblePaths(completed)[0], completed: [...completed], pending: pending[0] };
+  // R-03: unresolved departure evidence on the preferred companion preserves its
+  // frame only provisionally, for revalidation at the existing appointment; it
+  // is not healthy retention. Confirmed departure keeps the existing rejection.
+  const frame = lurkCycle.channelStates.get(retained)?.frame;
+  if (frameShowsNonChannel(frame) && noteFrameDeparture(frame) === 'confirmed') return null;
+  return { retained, completed: [...completed], pending: pending[0], frame };
 }
 
 // The roster can change during the existing 30-second inter-batch cooldown.
@@ -555,10 +617,15 @@ function validThreeChannelCompanionHandoff(handoff) {
           isSessionExcluded(path) || s?.state !== 'completed' || !s.selected;
       })) return false;
   const s = lurkCycle.channelStates.get(handoff.retained);
+  // R-03: revalidate the same frame object at the appointment. A channel or
+  // unknown (unreadable) observation clears stale departure evidence and stays
+  // tolerated as before, but unknown is not proof of recovery; a known
+  // non-channel page fails, so the existing fallback runs.
   return streamFrames.length === 1 && s?.frame === streamFrames[0] &&
+    (!handoff.frame || handoff.frame === streamFrames[0]) &&
     getFrameAssignedPath(streamFrames[0]) === handoff.retained &&
     (!getFrameCurrentPath(streamFrames[0]) || getFrameCurrentPath(streamFrames[0]) === handoff.retained) &&
-    streamFrames[0].container?.isConnected !== false;
+    noteFrameDeparture(streamFrames[0]) === 'none' && streamFrames[0].container?.isConnected !== false;
 }
 
 function cancelThreeChannelCompanionHandoff() {
@@ -578,15 +645,15 @@ function trimFramesForAcquisition(specialKeep = '') {
   // Called only at a safe boundary. A lone completed filler may be retained
   // if another channel came online after its original window.
   const pending = countPendingChannels();
+  // R-03: a known non-channel page is not kept as a companion at a boundary.
   const keep = specialKeep || (pending === 1 && streamFrames.length === 1
     && lurkCycle.channelStates.get(getFrameAssignedPath(streamFrames[0]))?.state === 'completed'
+    && !frameShowsNonChannel(streamFrames[0])
     ? getFrameAssignedPath(streamFrames[0]) : '');
   for (const sf of [...streamFrames]) {
     const path = getFrameAssignedPath(sf);
     if (path === keep || lurkCycle.channelStates.get(path)?.state === 'active') continue;
     removeStreamFrame(sf, `Releasing ${path} for next acquisition batch`, false, 0);
-    const state = lurkCycle.channelStates.get(path);
-    if (state) state.frame = null;
   }
 }
 function beginAcquisitionSelection(selectedPaths, newCycle = true) {
@@ -616,12 +683,14 @@ function markChannelTerminal(path, stateName, reason, cooldownMs = 0) {
   }
   const state = lurkCycle.channelStates.get(path);
   if (!state) return;
+  // An actual early end of a new window interrupts its batch (B-01).
+  if (state.state === 'active' && lurkCycle.batch?.newPaths.includes(path)) lurkCycle.batch.interrupted = true;
   if (state.state === 'active' && typeof state.diagnosticWindowStartedAt === 'number' && isDebugEnabled()) {
     const elapsed = Math.round(diagnosticNowMs() - state.diagnosticWindowStartedAt);
     log(`Window interrupted | channel=${path} elapsed=${elapsed}ms reason=${reason} result=${stateName}`, 'warning');
   }
   clearChannelAcquisitionTimer(state);
-  const sf = state.frame || findStreamFrameByPath(path);
+  const sf = resolveOwnedFrame(path, state.frame);
   if (sf) removeStreamFrame(sf, `Removing ${path}: ${reason}`, false, cooldownMs);
   state.frame = null;
   state.state = stateName; state.skipReason = reason; state.lastKnownLive = lurkCycle.latestLiveSet.has(path);
@@ -652,8 +721,9 @@ function refreshSelectionAtSafePoint() {
   const desiredSet = new Set(desired);
   for (const [path,state] of lurkCycle.channelStates) {
     state.selected = desiredSet.has(path);
-    if (!state.selected && state.frame && state.state !== 'active') {
-      removeStreamFrame(state.frame, 'No longer selected at batch boundary', false, 0);
+    const owned = state.frame && resolveOwnedFrame(path, state.frame);
+    if (!state.selected && owned && state.state !== 'active') {
+      removeStreamFrame(owned, 'No longer selected at batch boundary', false, 0);
       state.frame = null;
     }
   }
@@ -678,7 +748,6 @@ function refreshSelectionAtSafePoint() {
   lurkCycle.selectedPaths = desired;
   lurkCycle.settingsDirty = false;
   rebuildAcquisitionQueue();
-  return countPendingChannels() > 0;
 }
 function canTransitionAutomatically() {
   return isActivationPath() && !prefs.detectPause && !lurkCycle.awaitingResumeSnapshot;
@@ -686,9 +755,13 @@ function canTransitionAutomatically() {
 function recordAcquisitionFailure(path, reason) {
   const s = lurkCycle.channelStates.get(path);
   if (!s || !s.selected || lurkCycle.mode !== 'acquiring') return;
+  // Within a batch this is the failure of its active window or of its scheduled second opening.
+  if (lurkCycle.batch) lurkCycle.batch.interrupted = true;
   clearChannelAcquisitionTimer(s);
-  const hadCreatedFrame = !!s.frame;
-  if (s.frame) removeStreamFrame(s.frame, `Invalid ${path}: ${reason}`, false, 0);
+  // An active window already created its frame, even if teardown has since cleared the pointer.
+  const hadCreatedFrame = s.state === 'active' || !!s.frame;
+  const owned = s.frame && resolveOwnedFrame(path, s.frame);
+  if (owned) removeStreamFrame(owned, `Invalid ${path}: ${reason}`, false, 0);
   s.frame = null; s.acquisitionStartedAt = null;
   // A frame's creation already consumed one attempt in scheduleChannelWindow.
   // Only failed creation needs an increment here.
@@ -738,6 +811,16 @@ function resumeAcquisitionAfterSnapshot() {
   if (lurkCycle.mode !== 'acquiring' || prefs.detectPause) return;
   if (!lurkCycle.batch) { pumpAcquisitionQueue(); return; }
   const batch = lurkCycle.batch;
+  // Re-arm or settle every surviving active window, including when the second
+  // opening is still pending: a window timer that fired while paused is dead.
+  for (const path of batch.newPaths) {
+    const state = lurkCycle.channelStates.get(path);
+    if (state?.state !== 'active') continue;
+    clearChannelAcquisitionTimer(state);
+    const remaining = Math.max(0, ACQUISITION_DURATION_MS - (nowMs()-state.acquisitionStartedAt-(state.suspensionDeductionMs||0)));
+    const gen = lurkCycle.generation;
+    state.timerId = setTimeout(() => completeChannelAcquisition(path,gen),remaining);
+  }
   if (batch.pendingSecond && !batch.openedPaths.includes(batch.pendingSecond)) {
     // Resume a deferred opening no earlier than 60 seconds after the first.
     const remaining = Math.max(0,60000-(nowMs()-batch.startedAt));
@@ -750,28 +833,24 @@ function resumeAcquisitionAfterSnapshot() {
     },remaining);
     return;
   }
-  for (const path of batch.newPaths) {
-    const state = lurkCycle.channelStates.get(path);
-    if (state?.state !== 'active') continue;
-    clearChannelAcquisitionTimer(state);
-    const remaining = Math.max(0, ACQUISITION_DURATION_MS - (nowMs()-state.acquisitionStartedAt-(state.suspensionDeductionMs||0)));
-    const gen = lurkCycle.generation;
-    state.timerId = setTimeout(() => completeChannelAcquisition(path,gen),remaining);
-  }
   const remainingEnd = Math.max(0,...batch.newPaths.map(path => {
     const state = lurkCycle.channelStates.get(path);
     return state?.state === 'active' ? ACQUISITION_DURATION_MS - (nowMs()-state.acquisitionStartedAt-(state.suspensionDeductionMs||0)) : 0;
   }));
-  if (remainingEnd <= 0) finishAcquisitionBatch();
-  else scheduleBatchEnd(remainingEnd);
+  if (remainingEnd > 0) { scheduleBatchEnd(remainingEnd); return; }
+  // R-01: pause does not cancel the batch-bound boundary timer. While it is
+  // still pending, an interrupted batch keeps that actual deadline; the
+  // reconcile that follows applies the B-01 early-boundary rule instead.
+  if (batch.interrupted && lurkCycle.batchTimer) return;
+  finishAcquisitionBatch();
 }
 
 function scheduleChannelWindow(path, frame) {
   const s = lurkCycle.channelStates.get(path);
   if (!s) return;
   s.state = 'active'; s.frame = frame;
-  s.acquisitionStartedAt = nowMs(); s.progressMs = 0;
-  s.validity = 'indeterminate'; s.observedLoad = false; s.suspensionDeductionMs = 0;
+  s.acquisitionStartedAt = nowMs();
+  s.observedLoad = false; s.suspensionDeductionMs = 0;
   s.attemptCount += 1;
   s.diagnosticWindowStartedAt = isDebugEnabled() ? diagnosticNowMs() : null;
   const gen = lurkCycle.generation;
@@ -788,19 +867,33 @@ function completeChannelAcquisition(path, generation) {
     return;
   }
   const elapsed = nowMs() - s.acquisitionStartedAt;
-  const progress = Math.max(s.progressMs, elapsed - (s.suspensionDeductionMs || 0));
+  const progress = Math.max(0, elapsed - (s.suspensionDeductionMs || 0));
   if (progress < ACQUISITION_DURATION_MS) {
     s.timerId = setTimeout(() => completeChannelAcquisition(path,generation), ACQUISITION_DURATION_MS - progress);
     return;
   }
-  // An inaccessible cross-origin document is not a proven failure; only an
-  // actually observed load/valid same-channel frame may be marked completed.
-  if (!s.observedLoad && s.validity !== 'valid') {
+  // C-02: a known non-channel page blocks credit until the observation resolves;
+  // wait for the next eligible confirmation instead of retrying every second.
+  const departure = noteFrameDeparture(frame);
+  if (departure === 'confirmed') {
+    frame.departure = null;
+    recordAcquisitionFailure(path, 'navigated-away-during-acquisition:non-channel');
+    return;
+  }
+  if (departure === 'pending') {
+    clearChannelAcquisitionTimer(s);
+    s.timerId = setTimeout(() => completeChannelAcquisition(path,generation), departureWaitMs(frame));
+    return;
+  }
+  // An inaccessible cross-origin document is not a proven failure. Completion
+  // needs observed load evidence (a same-channel or unreadable-document load of
+  // this frame); it is not verification of playback.
+  if (!s.observedLoad) {
     s.state = 'indeterminate'; s.skipReason = 'load-unobservable';
     s.steadyRetryAfter = nowMs() + STEADY_RECOVERY_COOLDOWN_MS;
     if (frame) { removeStreamFrame(frame, 'Unconfirmed iframe observation budget', false, 0); s.frame = null; }
   } else {
-    s.state = 'completed'; s.completedAt = nowMs(); s.progressMs = ACQUISITION_DURATION_MS;
+    s.state = 'completed'; s.completedAt = nowMs();
   }
   clearChannelAcquisitionTimer(s);
   const diagnosticElapsed = typeof s.diagnosticWindowStartedAt !== 'number' ? null :
@@ -814,11 +907,51 @@ function completeChannelAcquisition(path, generation) {
 function scheduleBatchEnd(delay) {
   if (lurkCycle.batchTimer) clearTimeout(lurkCycle.batchTimer);
   const gen = lurkCycle.generation;
-  lurkCycle.batchTimer = setTimeout(() => {
-    lurkCycle.batchTimer = 0;
-    if (gen !== lurkCycle.generation || !canTransitionAutomatically()) return;
+  const batch = lurkCycle.batch;
+  // Bound to its batch: an obsolete callback can neither finish a newer batch
+  // nor clear a newer timer ID.
+  const id = setTimeout(() => {
+    if (lurkCycle.batchTimer === id) lurkCycle.batchTimer = 0;
+    if (gen !== lurkCycle.generation || lurkCycle.batch !== batch || !canTransitionAutomatically()) return;
     finishAcquisitionBatch();
   }, delay);
+  lurkCycle.batchTimer = id;
+}
+// B-01: an interrupted batch (a new window ended early or its scheduled
+// second failed) may retire at a safe boundary once nothing legitimate remains
+// in it, instead of idling until its planned end. Called only after roster,
+// exclusion and frame mutations have settled; never from finishAcquisitionBatch.
+function pendingSecondMayStillOpen(batch) {
+  const second = batch.pendingSecond;
+  if (!second || batch.pendingSecondRole !== 'acquisition' || isSessionExcluded(second) ||
+      !whitelistSet.has(channelNameFromPath(second))) return false;
+  const s = lurkCycle.channelStates.get(second);
+  if (!s || s.attemptCount >= 3) return false;
+  if (s.state === 'pending') return !!s.selected;
+  // A temporarily offline original candidate may return before its appointment.
+  return isTemporarilyOffline(s) && s.completedAt === null;
+}
+function maybeFinishInterruptedBatch() {
+  const batch = lurkCycle.batch;
+  if (!batch?.interrupted || lurkCycle.mode !== 'acquiring' || !canTransitionAutomatically()) return false;
+  if (batch.newPaths.some(p => lurkCycle.channelStates.get(p)?.state === 'active')) return false;
+  if (pendingSecondMayStillOpen(batch)) return false;
+  if (batch.pendingSecond) {
+    // An appointment that can no longer legally open, or a passive filler,
+    // cannot hold an interrupted batch; keep the first-window boundary.
+    if (lurkCycle.openingTimer) clearTimeout(lurkCycle.openingTimer);
+    lurkCycle.openingTimer = 0;
+    batch.pendingSecond = null;
+    batch.pendingSecondRole = null;
+    scheduleBatchEnd(Math.max(0, batch.startedAt + ACQUISITION_DURATION_MS - nowMs()));
+  }
+  // With no eligible roster, the original boundary is preserved.
+  if (!lurkCycle.latestLivePaths.some(p => !isSessionExcluded(p))) return false;
+  if (lurkCycle.batchTimer) clearTimeout(lurkCycle.batchTimer);
+  lurkCycle.batchTimer = 0;
+  logSchedulerState('Interrupted batch reached an early safe boundary');
+  finishAcquisitionBatch();
+  return true;
 }
 function finishAcquisitionBatch() {
   if (lurkCycle.mode !== 'acquiring' || !lurkCycle.batch || !canTransitionAutomatically()) return;
@@ -830,7 +963,8 @@ function finishAcquisitionBatch() {
   if (lurkCycle.batch.newPaths.some(path => lurkCycle.channelStates.get(path)?.state === 'active')) {
     const remaining = Math.max(1000,...lurkCycle.batch.newPaths.map(p => {
       const s=lurkCycle.channelStates.get(p);
-      return s?.state === 'active' ? ACQUISITION_DURATION_MS-(nowMs()-s.acquisitionStartedAt-(s.suspensionDeductionMs||0)) : 0;
+      return s?.state === 'active' ? Math.max(departureWaitMs(s.frame),
+        ACQUISITION_DURATION_MS-(nowMs()-s.acquisitionStartedAt-(s.suspensionDeductionMs||0))) : 0;
     }));
     scheduleBatchEnd(remaining); return;
   }
@@ -851,17 +985,53 @@ function finishAcquisitionBatch() {
     }, 30000);
   } else pumpAcquisitionQueue();
 }
+function isTemporarilyOffline(s) {
+  return ['offline', 'skipped'].includes(s?.state) &&
+    ['offline-before-acquisition-complete', 'offline-during-acquisition-cycle'].includes(s.skipReason);
+}
+// Revalidate the original scheduled second path in its original role at its
+// appointment. A temporarily offline/skipped original candidate may be
+// restored; no other path is substituted and nothing opens untracked.
+function restoreScheduledSecond(batch, second) {
+  const s = lurkCycle.channelStates.get(second);
+  if (!s || !lurkCycle.latestLiveSet.has(second) || isSessionExcluded(second) ||
+      !whitelistSet.has(channelNameFromPath(second)) || findStreamFrameByPath(second) ||
+      isPathCoolingDown(second) || (s.retryAfter || 0) > nowMs()) return false;
+  const returned = isTemporarilyOffline(s);
+  const role = batch.pendingSecondRole;
+  if (role === 'acquisition') {
+    if (s.attemptCount >= 3) return false;
+    if (s.state === 'pending') return s.selected;
+    if (!returned || s.completedAt !== null) return false;
+  } else if (role === 'filler') {
+    if (typeof s.completedAt !== 'number') return false;
+    if (s.state === 'completed') return s.selected;
+    if (!returned) return false;
+  } else return false;
+  if (!lurkCycle.selectedPaths.includes(second)) {
+    if (lurkCycle.selectedPaths.length >= MAX_FRAMES) return false;
+    lurkCycle.selectedPaths = orderSelectedPaths([...lurkCycle.selectedPaths, second]);
+  }
+  if (role === 'acquisition') setChannelPending(second);
+  else { s.state = 'completed'; s.skipReason = null; s.selected = true; }
+  rebuildAcquisitionQueue();
+  return true;
+}
 function openSecondBatchFrame(batch, second) {
   if (lurkCycle.batch !== batch || !canTransitionAutomatically()) return;
   batch.pendingSecond = null;
-  if (!lurkCycle.latestLiveSet.has(second) || isSessionExcluded(second)) {
+  const eligible = restoreScheduledSecond(batch, second);
+  batch.pendingSecondRole = null;
+  if (!eligible) {
     scheduleBatchEnd(Math.max(0,batch.startedAt+ACQUISITION_DURATION_MS-nowMs()));
+    maybeFinishInterruptedBatch();
     return;
   }
   const frame = setupFrame(second);
   if (!frame) {
     if (lurkCycle.channelStates.get(second)?.state === 'pending') recordAcquisitionFailure(second,'iframe-open-failed');
     scheduleBatchEnd(Math.max(0,batch.startedAt+ACQUISITION_DURATION_MS-nowMs()));
+    maybeFinishInterruptedBatch();
     return;
   }
   batch.openedPaths.push(second);
@@ -897,6 +1067,7 @@ function pumpAcquisitionQueue() {
   // single completed frame for a late-arriving second channel.
   const retained = streamFrames.length === 1 && newPaths.length === 1
     && lurkCycle.channelStates.get(getFrameAssignedPath(streamFrames[0]))?.state === 'completed'
+    && !frameShowsNonChannel(streamFrames[0])
     && (!lurkCycle.specialCompanionHandoff ||
         (lurkCycle.specialCompanionHandoff.pending === newPaths[0] &&
          validThreeChannelCompanionHandoff(lurkCycle.specialCompanionHandoff)));
@@ -915,6 +1086,7 @@ function pumpAcquisitionQueue() {
   if (second && streamFrames.length < ACQUISITION_IFRAME_LIMIT) {
     const gen = lurkCycle.generation;
     batch.pendingSecond = second;
+    batch.pendingSecondRole = newPaths.length > 1 ? 'acquisition' : 'filler';
     lurkCycle.openingTimer = setTimeout(() => {
       lurkCycle.openingTimer = 0;
       if (gen !== lurkCycle.generation || !canTransitionAutomatically() || lurkCycle.batch !== batch) return;
@@ -962,12 +1134,21 @@ function continueFinalisation(generation) {
     const p = getFrameAssignedPath(sf);
     if (p && wantedSet.has(p) && !seen.has(p)) { seen.add(p); continue; }
     removeStreamFrame(sf, 'Removing ineligible finalisation frame', false, 0);
-    const state = lurkCycle.channelStates.get(p);
-    if (state) state.frame = null;
   }
+  // C-02: a slot showing a known non-channel page is not yet healthy; the raid
+  // check observes it and removes it once the departure is confirmed.
+  for (const sf of [...streamFrames]) if (frameShowsNonChannel(sf)) checkAndHandleRaid(sf);
   const missing = wanted.filter(path => !findStreamFrameByPath(path));
-  if (!missing.length) { enterSteadyMode(wanted); return; }
+  const unresolved = streamFrames.filter(frameShowsNonChannel);
+  if (!missing.length && !unresolved.length) { enterSteadyMode(wanted); return; }
   if (lurkCycle.finaliseTimer) return;
+  if (!missing.length) {
+    lurkCycle.finaliseTimer = setTimeout(() => {
+      lurkCycle.finaliseTimer = 0;
+      continueFinalisation(generation);
+    }, Math.max(1000, Math.min(...unresolved.map(departureWaitMs))));
+    return;
+  }
   const remaining = lurkCycle.lastFinalOpenAt === null ? 0 :
     Math.max(0, FINAL_REOPEN_STAGGER_MS - (nowMs()-lurkCycle.lastFinalOpenAt));
   if (remaining > 0) {
@@ -991,12 +1172,14 @@ function continueFinalisation(generation) {
     lurkCycle.lastFinalOpenAt = nowMs();
   }
   const remainingPaths = getFinalSelectedPaths().filter(p => !findStreamFrameByPath(p));
-  if (!remainingPaths.length) enterSteadyMode(getFinalSelectedPaths());
+  const stillUnresolved = streamFrames.filter(frameShowsNonChannel);
+  if (!remainingPaths.length && !stillUnresolved.length) enterSteadyMode(getFinalSelectedPaths());
   else {
     lurkCycle.finaliseTimer = setTimeout(() => {
       lurkCycle.finaliseTimer = 0;
       continueFinalisation(generation);
-    },frame ? FINAL_REOPEN_STAGGER_MS : DETECT_SOON_MIN_MS);
+    }, remainingPaths.length ? (frame ? FINAL_REOPEN_STAGGER_MS : DETECT_SOON_MIN_MS) :
+      Math.max(1000, Math.min(...stillUnresolved.map(departureWaitMs))));
   }
 }
 
@@ -1083,8 +1266,6 @@ function advancePriorityRestartCleanup(token) {
       diagnosticLastClosureAt = closedAt;
       log(`Closed ${closedPath} | ${gap} remaining=${streamFrames.length}`, 'lifecycle');
     }
-    const state = lurkCycle.channelStates.get(getFrameAssignedPath(frame));
-    if (state) state.frame = null;
   }
   if (!streamFrames.length) {
     finishPriorityRestartCleanup(token);
@@ -1178,8 +1359,6 @@ function reconcileSteadyIframes(heldPriorityPaths = lurkCycle.priorityPendingPat
     if (isSessionExcluded(p) || !whitelistSet.has(channelNameFromPath(p)) ||
         (!preserve && (!desiredSet.has(p) || !lurkCycle.latestLiveSet.has(p)))) {
       removeStreamFrame(sf, 'Steady eligibility/priority reconcile', false, 0);
-      const state = lurkCycle.channelStates.get(p);
-      if (state) state.frame = null;
     }
   }
   // A routine single vacant slot remains immediate. When several slots are
@@ -1296,7 +1475,8 @@ function reconcileLurkCycle(liveWhitelistPaths, detectedLiveCount, coverage = 'e
   }
   const reported = Array.from(liveWhitelistPaths || []);
   const priorityTransitions = observePriorityTransitions(observationId, reported, coverage);
-  // At the 50-edge limit, omission cannot establish offline status.
+  // With uncertain coverage (the 50-edge limit, a malformed entry or a relevant
+  // or ambiguous GraphQL error), omission cannot establish offline status.
   if (coverage === 'uncertain') {
     for (const p of lurkCycle.latestLivePaths) {
       if (!reported.includes(p) && !isSessionExcluded(p) && whitelistSet.has(channelNameFromPath(p))) reported.push(p);
@@ -1346,7 +1526,6 @@ function reconcileLurkCycle(liveWhitelistPaths, detectedLiveCount, coverage = 'e
   }
 
   if (lurkCycle.mode !== 'acquiring') return;
-  if (resuming) resumeAcquisitionAfterSnapshot();
 
   let lostSelectedChannels = 0;
   for (const path of [...lurkCycle.selectedPaths]) {
@@ -1362,8 +1541,12 @@ function reconcileLurkCycle(liveWhitelistPaths, detectedLiveCount, coverage = 'e
     lostSelectedChannels += 1;
   }
 
-  if (lostSelectedChannels) maybeAddReplacementChannels(lostSelectedChannels);
+  if (lostSelectedChannels) maybeAddReplacementChannels();
   if (lurkCycle.settingsDirty) reconcileAcquisitionSelectionAfterSettingsChange();
+  // Resume only after the resumed roster's offline/exclusion mutations have
+  // settled, so an absent channel is never credited for an expired window.
+  if (resuming) resumeAcquisitionAfterSnapshot();
+  maybeFinishInterruptedBatch();
   pumpAcquisitionQueue();
 }
 
@@ -1389,12 +1572,14 @@ function handleManualStreamClose(sf) {
   lurkCycle.manualExclusions.add(path);
   const state = lurkCycle.channelStates.get(path);
   if (state) markChannelTerminal(path, 'skipped', 'closed-by-user', 0);
-  else removeStreamFrame(sf, 'Closed manually', false, 0);
+  // The clicked frame itself closes even when a state pointer is stale (C-01).
+  if (streamFrames.includes(sf)) removeStreamFrame(sf, 'Closed manually', false, 0);
   removePathFromSelection(path);
   lurkCycle.latestLivePaths = lurkCycle.latestLivePaths.filter(p => p !== path);
   lurkCycle.latestLiveSet.delete(path);
   lurkCycle.finalRetainedPaths = lurkCycle.finalRetainedPaths.filter(p => p !== path);
   setStreamsBadge(streamFrames.length, lurkCycle.latestDetectedLiveCount);
+  maybeFinishInterruptedBatch();
   if (!prefs.detectPause) requestDetectSoon();
 }
 
@@ -1414,6 +1599,7 @@ function revokeWhitelistPath(path) {
   clearPathOpening(p);
   clearPathCooldown(p);
   setStreamsBadge(streamFrames.length, lurkCycle.latestDetectedLiveCount);
+  maybeFinishInterruptedBatch();
 }
 
 function findOtherFrameForPath(path, exclude) {
@@ -1433,6 +1619,8 @@ function removeStreamFrame(sf, reason, updateBadge = true, cooldownMs = REOPEN_C
   const assignedPath = getFrameAssignedPath(sf);
   if (assignedPath && cooldownMs > 0) markReopenCooldown(assignedPath, cooldownMs);
   safeTearDownStream(sf);
+  // A removed frame is no channel's frame any more; other associations stay (C-01).
+  for (const s of lurkCycle.channelStates.values()) if (s.frame === sf) s.frame = null;
   const before = streamFrames.length;
   streamFrames = streamFrames.filter(x => x !== sf && x.frame !== frame);
   if (updateBadge && before !== streamFrames.length) setStreamsBadge(streamFrames.length, null);
@@ -1446,6 +1634,28 @@ function checkAndHandleRaid(sf) {
   if (!prefs.autoClose && !acquisitionFrame && lurkCycle.mode !== 'finalising') return false;
 
   try {
+    // C-02: route a confirmed non-channel departure by phase, through the
+    // existing failure, finalisation and removal policies.
+    const departure = noteFrameDeparture(sf);
+    if (departure !== 'none') {
+      // R-02: controlled priority cleanup keeps sole authority over its frames
+      // (spaced closures, no cooldown, no reopening before a fresh snapshot).
+      if (departure === 'pending' || lurkCycle.awaitingResumeSnapshot ||
+          lurkCycle.mode === 'restartCleanup' || lurkCycle.mode === 'restartAwaitingSnapshot') return false;
+      const departed = getFrameAssignedPath(sf);
+      sf.departure = null;
+      if (acquisitionFrame) return handleAcquisitionFrameFailure(sf, 'navigated-away-during-acquisition:non-channel');
+      if (lurkCycle.mode === 'finalising') {
+        removeStreamFrame(sf, 'Finalisation frame navigated away', false, 0);
+        requestDetectSoon();
+        return true;
+      }
+      markReopenCooldown(departed, RAID_REOPEN_COOLDOWN_MS);
+      removeStreamFrame(sf, `Frame ${departed} left for a non-channel page. Closing and allowing it to reopen if still live.`);
+      requestDetectSoon();
+      return true;
+    }
+
     const doc = safeFrameDoc(sf);
     if (!doc) return false;
 
@@ -1463,8 +1673,6 @@ function checkAndHandleRaid(sf) {
     }
     if (navigatedAway && lurkCycle.mode === 'finalising') {
       removeStreamFrame(sf, 'Finalisation frame navigated away', false, 0);
-      const original = lurkCycle.channelStates.get(assignedPath);
-      if (original) original.frame = null;
       requestDetectSoon();
       return true;
     }
@@ -1490,6 +1698,9 @@ function checkAndHandleRaid(sf) {
 
     if (navigatedAway) {
       log(`Frame ${assignedPath} navigated to allowed ${currentPath}. Reassigning frame.`);
+      // Detach the source only; destination history and credit are untouched (C-01).
+      const source = lurkCycle.channelStates.get(assignedPath);
+      if (source?.frame === sf) source.frame = null;
       sf.assignedPath = currentPath;
       sf.currentPath = currentPath;
       requestDetectSoon();
@@ -1830,7 +2041,6 @@ function onFrameLoaded(e) {
       (observedPath === path || (!accessibleDoc && !observedPath))) {
     state.observedLoad = true;
     // A cross-origin load is unverified evidence, not confirmation of playback.
-    state.validity = observedPath === path ? 'same-channel-load' : 'cross-origin-load-unverified';
   }
 
   try {
@@ -1855,6 +2065,8 @@ function onFrameLoaded(e) {
   stopTheatreSync(obj);
   ensureTheatreMode(obj);
   checkAndHandleRaid(obj);
+  // A load event is a safe event boundary for a failure it caused (B-01).
+  maybeFinishInterruptedBatch();
 }
 
 function setFrameSize(item) {
@@ -2049,6 +2261,40 @@ function summariseErrors(root) {
   }
 }
 
+// Classify one accepted live-list response. Returns null for an unusable list
+// (existing failure path), otherwise usable positive paths and coverage. Only a
+// valid bare login yields a positive; malformed entries, the 50-edge limit or a
+// relevant/ambiguous GraphQL error make omission uncertain rather than offline.
+const LIVE_LIST_PATH = ['currentUser', 'followedLiveUsers', 'edges'];
+function liveListErrorIsRelevant(err) {
+  const raw = err?.path;
+  if (!Array.isArray(raw) || !raw.length) return true;
+  const p = raw[0] === 'data' ? raw.slice(1) : raw;
+  if (!p.length) return true;
+  for (let i = 0; i < Math.min(p.length, LIVE_LIST_PATH.length); i++) {
+    if (typeof p[i] !== 'string') return true;
+    if (p[i] !== LIVE_LIST_PATH[i]) return false;
+  }
+  return true;
+}
+function classifyLiveList(root) {
+  const edges = root?.data?.currentUser?.followedLiveUsers?.edges;
+  if (!Array.isArray(edges)) return null;
+  let uncertain = edges.length >= 50;
+  const items = [];
+  for (const e of edges) {
+    const login = e?.node?.login;
+    const name = typeof login === 'string' ? login.toLowerCase() : '';
+    if (!CHANNEL_NAME_RE.test(name)) { uncertain = true; continue; }
+    if (NON_CHANNEL_ROOTS.has(name)) continue;
+    items.push(`/${name}`);
+  }
+  const errs = root?.errors;
+  if (errs !== undefined && errs !== null &&
+      (!Array.isArray(errs) || errs.some(liveListErrorIsRelevant))) uncertain = true;
+  return { items, coverage: uncertain ? 'uncertain' : 'established' };
+}
+
 // ---- Detection loop with exponential backoff ----
 async function detect() {
   if (!isActivationPath()) return;
@@ -2066,11 +2312,15 @@ async function detect() {
   const detectGeneration = lurkCycle.generation;
   const requestEpoch = detectionEpoch;
   const beganAwaitingResume = lurkCycle.awaitingResumeSnapshot;
+  // Request-start provenance for a priority restart: only a pass that began
+  // after cleanup completed may authorise re-entry (including its auth retry).
+  const beganAwaitingRestart = lurkCycle.mode === 'restartAwaitingSnapshot';
   const responseIsStale = () => requestEpoch !== detectionEpoch ||
     (lurkCycle.awaitingResumeSnapshot && !beganAwaitingResume);
   let requestSuccess = false;
   try {
     let items = null;
+    let coverage = 'established';
 
     let text = null;
     let parsed = null;
@@ -2122,10 +2372,11 @@ async function detect() {
           const t2 = await doRequest(nextAnon);
           const p2 = JSON.parse(t2);
           const r2 = Array.isArray(p2) ? p2[0] : p2;
-          const e2 = r2?.data?.currentUser?.followedLiveUsers?.edges;
-          if (Array.isArray(e2)) {
+          const listing2 = classifyLiveList(r2);
+          if (listing2) {
             fetchOpts.anonymous = nextAnon;
-            items = e2.map(e => channelPathFromName(e?.node?.login)).filter(Boolean);
+            items = listing2.items;
+            coverage = listing2.coverage;
           } else {
             const summary = summariseErrors(r2);
             log(`Live list missing after retry.${summary ? ` Errors: ${summary}` : ''}`, 'warning');
@@ -2136,7 +2387,9 @@ async function detect() {
           items = null;
         }
       } else if (Array.isArray(edges)) {
-        items = edges.map(e => channelPathFromName(e?.node?.login)).filter(Boolean);
+        const listing = classifyLiveList(root);
+        items = listing.items;
+        coverage = listing.coverage;
       } else {
         const summary = summariseErrors(root);
         log(`Live list missing or unexpected.${summary ? ` Errors: ${summary}` : ''}`, 'warning');
@@ -2148,9 +2401,7 @@ async function detect() {
 
     // Neither a pre-pause request nor a pre-resume request is fresh evidence.
     if (responseIsStale()) return;
-    const coverage = Array.isArray(items) && items.length >= 50 ? 'uncertain' : 'established';
     const itemsSet = Array.isArray(items) ? new Set(items) : null;
-    const itemsArray = Array.isArray(items) ? items : [];
 
     if (itemsSet) {
       detectFailStreak = 0;
@@ -2174,10 +2425,13 @@ async function detect() {
       setStreamsBadge(streamFrames.length, null);
       return;
     }
+    // A pass already in flight when cleanup completed is not a post-cleanup
+    // snapshot; requestDetectSoon()/serial detection obtains the next pass.
+    if (lurkCycle.mode === 'restartAwaitingSnapshot' && !beganAwaitingRestart) return;
 
     clearExpiredPathState(coverage === 'established' ? itemsSet : null);
     const liveWhitelistPaths = buildLiveWhitelistPaths(itemsSet);
-    reconcileLurkCycle(liveWhitelistPaths, itemsArray.length, coverage, ++lurkCycle.priorityObservationCounter);
+    reconcileLurkCycle(liveWhitelistPaths, items.length, coverage, ++lurkCycle.priorityObservationCounter);
 
     if (prefs.autoCinema) {
       for (const sf of streamFrames) {
@@ -2191,7 +2445,7 @@ async function detect() {
       }
     }
 
-    setStreamsBadge(streamFrames.length, Array.isArray(items) ? items.length : null);
+    setStreamsBadge(streamFrames.length, items.length);
   } finally {
     detectBusy = false;
     const stale = responseIsStale() || detectGeneration !== lurkCycle.generation;
@@ -2712,7 +2966,7 @@ function scoreFromTabsMetrics({ distinctCount, liCount, hasTablist }) {
 
 function computeTabsContainerMetrics(container) {
   try {
-    if (!container || !container.isConnected) return { score: -1, tablistRank: 0, distinctCount: 0, anchorCount: 0, liCount: 0, hasTablist: false };
+    if (!container || !container.isConnected) return { score: -1, tablistRank: 0, distinctCount: 0, anchorCount: 0, liCount: 0 };
     const liCount = container.querySelectorAll('li[role="presentation"], li[role="tab"], [role="tab"]').length;
     const anchors = Array.from(container.querySelectorAll('a')).filter(isFollowingLinkAnchor);
     const anchorCount = anchors.length;
@@ -2728,8 +2982,8 @@ function computeTabsContainerMetrics(container) {
     const hasTablist = isRoleTablist || withinTablist;
     const tablistRank = isRoleTablist ? 2 : (withinTablist ? 1 : 0);
     const score = scoreFromTabsMetrics({ distinctCount, liCount, hasTablist });
-    return { score, tablistRank, distinctCount, anchorCount, liCount, hasTablist };
-  } catch { return { score: -1, tablistRank: 0, distinctCount: 0, anchorCount: 0, liCount: 0, hasTablist: false }; }
+    return { score, tablistRank, distinctCount, anchorCount, liCount };
+  } catch { return { score: -1, tablistRank: 0, distinctCount: 0, anchorCount: 0, liCount: 0 }; }
 }
 
 function compareDocumentOrder(a, b) {
