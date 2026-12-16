@@ -5,7 +5,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addStyle
-// @version      1.3
+// @version      1.4
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=x.com
 // @author       Xen
 // @description  Bookmark X profiles with notes if wanted. Based on the userscript by minnieo on GreasyFork. This script is improved and better compatible with Tampermonkey.
@@ -24,7 +24,16 @@
    * Configuration / constants
    ******************************************************************/
   const STORAGE_KEY = 'User_bookmarks';
-  
+
+  /**
+   * Patch 1.3 (reliability / failure-proofing):
+   * - Stop anchoring to "any More button"
+   * - Resolve the real Profile Header Actions Row container (the flex div that contains More + Follow/DM/etc.)
+   * - Insert bookmark button as FIRST CHILD of that container (leftmost)
+   * - Never inject during "sensitive profile" interstitial (container not present => no injection)
+   * - Add a small, targeted observer that tracks the header/actions region so React remounts self-heal
+   * - Keep burst guardrails, but correctness is now based on container invariants
+   */
   const BURST = {
     initMs: 15000,
     navMs: 9000,
@@ -490,6 +499,35 @@
         cursor: not-allowed;
       }
 
+      /* ===== Sidebar button: low-specificity defaults beneath X's styles ===== */
+      :where(#${UI.sidebarBtnId}) {
+        appearance: none;
+        border: 0;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        text-decoration: none;
+        cursor: pointer;
+      }
+
+      :where(#${UI.sidebarBtnId} > div) {
+        display: flex;
+        flex-direction: row;
+        align-items: center;
+        border-radius: 9999px;
+      }
+
+      #${UI.sidebarBtnId} [hidden] { display: none !important; }
+
+      #${UI.sidebarBtnId}:hover > div {
+        background-color: color-mix(in srgb, currentColor 9%, transparent);
+      }
+
+      #${UI.sidebarBtnId}:focus-visible {
+        outline: 2px solid currentColor;
+        outline-offset: -2px;
+      }
+
       /* ===== Profile button: keep it clickable and resilient to X overlays ===== */
       #${UI.profileBtnId} {
         margin-right: 8px;
@@ -918,76 +956,162 @@
   }
 
   /******************************************************************
-   * Sidebar injection: insert "User Bookmarks" directly below X Bookmarks
+   * Sidebar: place User Bookmarks immediately before native More
    ******************************************************************/
-  function getPrimaryNav() {
-    return document.querySelector('nav[aria-label="Primary"]');
-  }
+  const PRIMARY_NAV = 'nav[aria-label="Primary"]';
+  const SIDEBAR_MORE = 'button[data-testid="AppTabBar_More_Menu"]';
+  const SIDEBAR_MORE_FALLBACK = 'button[aria-label="More menu items"][aria-haspopup="menu"]';
+  const SIDEBAR_LABEL = 'User Bookmarks';
 
-  function findXBookmarksNavItem(nav) {
-    if (!nav) return null;
+  let sidebarNav = null;
+  let sidebarMore = null;
+  let sidebarButton = null;
+  let sidebarDirty = true;
+  let sidebarVisualDirty = true;
 
-    const a1 = nav.querySelector('a[href="/i/bookmarks"][aria-label="Bookmarks"]');
-    if (a1) return a1;
-
-    const a2 = nav.querySelector('a[aria-label="Bookmarks"][href*="bookmarks"]');
-    if (a2) return a2;
-
-    const visible = Array.from(nav.querySelectorAll('a[aria-label="Bookmarks"]')).find(isVisible);
-    return visible || null;
-  }
-
-  function setNavItemLabel(anchorEl, labelText) {
-    const spans = Array.from(anchorEl.querySelectorAll('span')).filter(s => (s.textContent || '').trim().length);
-    if (spans.length) {
-      spans[spans.length - 1].textContent = labelText;
-      for (const s of anchorEl.querySelectorAll('span')) {
-        if ((s.textContent || '') === ' ') s.textContent = '';
+  const scheduleSidebarRepair = throttleRAF(ensureSidebarButton);
+  const sidebarObserver = new MutationObserver((records) => {
+    let repair = false;
+    for (const { target, type } of records) {
+      if (sidebarMore && sidebarMore.contains(target)) {
+        sidebarVisualDirty = true;
+        repair = true;
       }
-      return;
+      if (target === sidebarNav || target.parentElement === sidebarNav) {
+        // Ignore our own visual rebuild. Direct child insertion/removal
+        // is reported on the nav itself and still checked.
+        if (target !== sidebarButton) {
+          repair = true;
+        }
+      }
+      if (type === 'childList' && sidebarButton?.contains(target) && !sidebarButton.querySelector('svg')) {
+        sidebarVisualDirty = true;
+        repair = true;
+      }
     }
-    const ltr = anchorEl.querySelector('[dir="ltr"]');
-    if (ltr) ltr.textContent = labelText;
+    if (repair) {
+      sidebarDirty = true;
+      scheduleSidebarRepair();
+    }
+  });
+
+  function copySidebarVisualAttributes(source, target) {
+    for (const name of ['class', 'style', 'dir', 'hidden']) {
+      if (source.hasAttribute(name)) target.setAttribute(name, source.getAttribute(name));
+      else target.removeAttribute(name);
+    }
+    return target;
+  }
+
+  function buildSidebarVisual(more) {
+    const layout = more.firstElementChild;
+    const nativeIcon = layout?.querySelector('svg');
+    if (!nativeIcon) return null;
+
+    const row = copySidebarVisualAttributes(layout, document.createElement('div'));
+    const icon = copySidebarVisualAttributes(nativeIcon, elementFromHtml(ICONS.bookmark));
+    // SVG presentation attributes keep the icon compact if its CSS classes
+    // stop resolving. Native sizing rules can still override these values.
+    icon.setAttribute('width', nativeIcon.getAttribute('width') || '24');
+    icon.setAttribute('height', nativeIcon.getAttribute('height') || '24');
+    icon.setAttribute('fill', 'currentColor');
+    icon.querySelector('path').removeAttribute('fill');
+    const iconWrapper = nativeIcon.parentElement;
+    if (iconWrapper === layout) {
+      row.appendChild(icon);
+    } else {
+      const wrapper = copySidebarVisualAttributes(iconWrapper, document.createElement('div'));
+      wrapper.appendChild(icon);
+      row.appendChild(wrapper);
+    }
+
+    const nativeLabel = layout.querySelector(':scope > div[dir]');
+    if (nativeLabel) {
+      const label = copySidebarVisualAttributes(nativeLabel, document.createElement('div'));
+      const nativeText = nativeLabel.querySelector('span');
+      const text = document.createElement('span');
+      if (nativeText) copySidebarVisualAttributes(nativeText, text);
+      text.textContent = SIDEBAR_LABEL;
+      label.appendChild(text);
+      row.appendChild(label);
+      // X may set a theme colour on the label but only a fill on the SVG.
+      if (nativeLabel.style.color) row.style.color = nativeLabel.style.color;
+    }
+    return row;
   }
 
   function ensureSidebarButton() {
-    if (document.getElementById(UI.sidebarBtnId)) return;
+    const nav = sidebarNav?.isConnected && sidebarNav.matches(PRIMARY_NAV)
+      ? sidebarNav
+      : document.querySelector(PRIMARY_NAV);
 
-    const nav = getPrimaryNav();
-    if (!nav) return;
-
-    const xBookmarks = findXBookmarksNavItem(nav);
-
-    let item;
-    if (xBookmarks) {
-      item = xBookmarks.cloneNode(true);
-    } else {
-      item = document.createElement('a');
-      item.className = 'css-175oi2r r-6koalj r-eqz5dr r-16y2uox r-1habvwh r-cnw61z r-13qz1uu r-1ny4l3l r-1loqt21';
-      item.innerHTML = `
-        <div class="css-175oi2r r-sdzlij r-dnmrzs r-1awozwy r-18u37iz r-1777fci r-xyw6el r-o7ynqc r-6416eg">
-          <div class="css-175oi2r">${ICONS.bookmark}</div>
-          <div dir="ltr" class="css-146c3p1 r-dnmrzs r-1udh08x r-1udbk01 r-3s2u2q r-bcqeeo r-1ttztb7 r-qvutc0 r-1qd0xha r-adyw6z r-135wba7 r-16dba41 r-dlybji r-nazi8o" style="color: rgb(231, 233, 234);">
-            <span class="css-1jxf684 r-bcqeeo r-1ttztb7 r-qvutc0 r-poiln3">User Bookmarks</span>
-          </div>
-        </div>
-      `;
+    if (nav !== sidebarNav) {
+      sidebarObserver.disconnect();
+      sidebarNav = nav;
+      sidebarDirty = true;
+      if (nav) {
+        sidebarObserver.observe(nav, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          attributeFilter: ['data-testid', 'aria-label', 'aria-haspopup', 'class', 'style', 'dir', 'hidden', 'width', 'height'],
+        });
+      }
     }
 
-    item.id = UI.sidebarBtnId;
-    item.setAttribute('aria-label', 'User Bookmarks');
-    item.setAttribute('role', 'link');
-    item.href = '#';
+    if (!sidebarDirty) return;
+    sidebarDirty = false;
+    const more = nav?.querySelector(`:scope > ${SIDEBAR_MORE}`)
+      || nav?.querySelector(`:scope > ${SIDEBAR_MORE_FALLBACK}`)
+      || null;
 
-    setNavItemLabel(item, 'User Bookmarks');
+    // Clean up stale markup and duplicates while retaining our live button.
+    for (const item of document.querySelectorAll(`#${UI.sidebarBtnId}`)) {
+      if (item !== sidebarButton) item.remove();
+    }
 
-    item.addEventListener('click', (e) => {
-      e.preventDefault();
-      openListModal();
-    });
+    if (more !== sidebarMore) sidebarVisualDirty = true;
+    sidebarMore = more;
+    if (!more) {
+      sidebarButton?.remove();
+      return;
+    }
 
-    if (xBookmarks && xBookmarks.parentElement) xBookmarks.insertAdjacentElement('afterend', item);
-    else nav.appendChild(item);
+    if (sidebarVisualDirty) {
+      const visual = buildSidebarVisual(more);
+      if (!visual) {
+        sidebarButton?.remove();
+        return;
+      }
+      if (!sidebarButton) {
+        sidebarButton = document.createElement('button');
+        sidebarButton.id = UI.sidebarBtnId;
+        sidebarButton.type = 'button';
+        sidebarButton.setAttribute('aria-label', SIDEBAR_LABEL);
+        sidebarButton.setAttribute('aria-haspopup', 'dialog');
+        sidebarButton.setAttribute('aria-controls', UI.listModalId);
+        sidebarButton.addEventListener('click', openListModal);
+      }
+      copySidebarVisualAttributes(more, sidebarButton);
+      sidebarButton.replaceChildren(visual);
+      sidebarVisualDirty = false;
+    }
+
+    if (sidebarButton.parentElement !== nav || sidebarButton.nextElementSibling !== more) {
+      nav.insertBefore(sidebarButton, more);
+    }
+  }
+
+  function installSidebarRecovery() {
+    // The nav observer cannot see removal of its own root or an ancestor.
+    const recover = () => {
+      if (!document.hidden && (!sidebarNav?.isConnected || !sidebarNav.matches(PRIMARY_NAV))) {
+        ensureSidebarButton();
+      }
+    };
+    window.setInterval(recover, 2000);
+    document.addEventListener('visibilitychange', recover);
+    window.addEventListener('pageshow', recover);
   }
 
   /******************************************************************
@@ -1437,6 +1561,7 @@
     ensureAddModal();
 
     runEnsures();
+    installSidebarRecovery();
     installSpaGuards();
 
     setTimeout(() => scheduleEnsures(), 1500);
