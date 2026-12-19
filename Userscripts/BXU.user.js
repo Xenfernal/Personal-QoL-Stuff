@@ -5,7 +5,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addStyle
-// @version      1.5
+// @version      1.5.1
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=x.com
 // @author       Xen
 // @description  Bookmark X profiles with notes if wanted. Based on the userscript by minnieo on GreasyFork. This script is improved and better compatible with Tampermonkey.
@@ -30,7 +30,7 @@
   const SORTS = new Map([
     ['original', 'Original order'], ['nameAsc', 'Name (A–Z)'], ['nameDesc', 'Name (Z–A)'],
     ['handleAsc', '@Handle (A–Z)'], ['handleDesc', '@Handle (Z–A)'],
-    ['newest', 'Newest first'], ['oldest', 'Oldest first'], ['custom', 'Custom order'],
+    ['newest', 'Newest first'], ['custom', 'Custom order'],
   ]);
   const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
@@ -650,12 +650,12 @@
   async function orderedBookmarks(items, mode) {
     if (!SORTS.has(mode) || mode === 'original') return items;
     if (mode === 'custom') return customBookmarks(items);
-    if (mode === 'newest' || mode === 'oldest') {
+    if (mode === 'newest') {
       return items.slice().sort((a, b) => {
         const hasA = Number.isFinite(a.addedAt);
         const hasB = Number.isFinite(b.addedAt);
         if (!hasA || !hasB) return Number(hasB) - Number(hasA);
-        return mode === 'newest' ? b.addedAt - a.addedAt : a.addedAt - b.addedAt;
+        return b.addedAt - a.addedAt;
       });
     }
     const direction = mode.endsWith('Asc') ? 1 : -1;
