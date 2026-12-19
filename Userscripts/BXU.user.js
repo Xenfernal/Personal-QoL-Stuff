@@ -5,7 +5,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addStyle
-// @version      1.4
+// @version      1.5
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=x.com
 // @author       Xen
 // @description  Bookmark X profiles with notes if wanted. Based on the userscript by minnieo on GreasyFork. This script is improved and better compatible with Tampermonkey.
@@ -24,6 +24,15 @@
    * Configuration / constants
    ******************************************************************/
   const STORAGE_KEY = 'User_bookmarks';
+  // v1.5: persistent panel sorting, custom moves and link-based actions.
+  const SORT_KEY = STORAGE_KEY + '_sortMode';
+  const ORDER_KEY = STORAGE_KEY + '_customOrder';
+  const SORTS = new Map([
+    ['original', 'Original order'], ['nameAsc', 'Name (A–Z)'], ['nameDesc', 'Name (Z–A)'],
+    ['handleAsc', '@Handle (A–Z)'], ['handleDesc', '@Handle (Z–A)'],
+    ['newest', 'Newest first'], ['oldest', 'Oldest first'], ['custom', 'Custom order'],
+  ]);
+  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
   /**
    * Patch 1.3 (reliability / failure-proofing):
@@ -104,14 +113,15 @@
     try {
       if (typeof GM !== 'undefined' && typeof GM.setValue === 'function') {
         await GM.setValue(key, value);
-        return;
+      } else if (typeof GM_setValue === 'function') {
+        await GM_setValue(key, value);
+      } else {
+        throw new Error('Storage unavailable');
       }
-      if (typeof GM_setValue === 'function') {
-        GM_setValue(key, value);
-        return;
-      }
+      return true;
     } catch (e) {
       console.warn('[DiscreteFollow] gmSet failed:', e);
+      return false;
     }
   }
 
@@ -277,7 +287,9 @@
       ? bookmarks.map(sanitiseBookmark).filter(Boolean)
       : [];
     const deduped = dedupeByLink(cleaned);
-    await gmSet(STORAGE_KEY, JSON.stringify(deduped));
+    if (!await gmSet(STORAGE_KEY, JSON.stringify(deduped))) {
+      throw new Error('Could not save bookmarks');
+    }
   }
 
   /******************************************************************
@@ -412,6 +424,45 @@
         padding: 18px 14px;
         font-size: 13px;
         background: transparent;
+      }
+
+      #${UI.listModalId} .tm-df-modal-header {
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .tm-df-sort {
+        margin-left: auto;
+        background: #212121;
+        color: rgb(231,233,234);
+        color-scheme: dark;
+        border: 1px solid rgba(255,255,255,.18);
+        border-radius: 10px;
+        padding: 6px;
+        font: inherit;
+        font-size: 13px;
+        cursor: pointer;
+      }
+      .tm-df-grip {
+        cursor: grab;
+        touch-action: none;
+        user-select: none;
+        color: #aaa;
+        font-size: 21px;
+        padding: 5px;
+        margin: -5px 0 -5px -5px;
+      }
+      .tm-df-item[data-moving] { opacity: .55; }
+      .tm-df-item[data-drop="before"] { box-shadow: 0 -3px #55b5f9; }
+      .tm-df-item[data-drop="after"] { box-shadow: 0 3px #55b5f9; }
+      .tm-df-action-btn:disabled { opacity: .35; cursor: default; }
+      .tm-df-actions { flex-wrap: wrap; max-width: 100%; }
+      .tm-df-row .tm-df-link { flex: 1; min-width: 0; }
+      .tm-df-list { overscroll-behavior: contain; }
+      @media (max-width: 520px) {
+        .tm-df-row { flex-wrap: wrap; }
+        .tm-df-actions { width: 100%; justify-content: flex-end; gap: 5px; }
+        #${UI.listModalId} .tm-df-modal-title { flex: 1; }
+        .tm-df-sort { order: 1; width: 100%; }
       }
 
       /* ===== Add modal ===== */
@@ -562,6 +613,157 @@
   /******************************************************************
    * List Modal UI (safe DOM rendering)
    ******************************************************************/
+  // Serialize list changes so a slow storage read cannot overwrite a later render.
+  let listTasks = Promise.resolve();
+  function queueList(task) {
+    listTasks = listTasks.then(() => task()).catch(error => {
+      console.warn('[DiscreteFollow] list action failed:', error);
+      alert('Could not complete the bookmark action. Please try again.');
+    });
+  }
+
+  async function savePreference(key, value) {
+    if (!await gmSet(key, value)) alert('Could not save the bookmark sorting preference.');
+  }
+
+  function saveOrder(items) {
+    return savePreference(ORDER_KEY, JSON.stringify(items.map(b => b.link)));
+  }
+
+  async function customBookmarks(items) {
+    let saved;
+    try { saved = JSON.parse(await gmGet(ORDER_KEY, 'null')); }
+    catch { return items; }
+    if (!Array.isArray(saved)) return items;
+    const remaining = new Map(items.map(b => [b.link, b]));
+    const known = [];
+    for (const link of saved) {
+      if (remaining.has(link)) {
+        known.push(remaining.get(link));
+        remaining.delete(link);
+      }
+    }
+    // Missing links may have been added by an older script.
+    return known.length ? [...Array.from(remaining.values()).reverse(), ...known] : items;
+  }
+
+  async function orderedBookmarks(items, mode) {
+    if (!SORTS.has(mode) || mode === 'original') return items;
+    if (mode === 'custom') return customBookmarks(items);
+    if (mode === 'newest' || mode === 'oldest') {
+      return items.slice().sort((a, b) => {
+        const hasA = Number.isFinite(a.addedAt);
+        const hasB = Number.isFinite(b.addedAt);
+        if (!hasA || !hasB) return Number(hasB) - Number(hasA);
+        return mode === 'newest' ? b.addedAt - a.addedAt : a.addedAt - b.addedAt;
+      });
+    }
+    const direction = mode.endsWith('Asc') ? 1 : -1;
+    const keys = new Map();
+    for (const b of items) {
+      let key = b.userName;
+      if (mode.startsWith('handle')) {
+        try { key = getHandleFromPathname(new URL(b.link).pathname) || b.link; }
+        catch { key = b.link; }
+      }
+      keys.set(b, key);
+    }
+    return items.slice().sort((a, b) => direction * collator.compare(keys.get(a), keys.get(b)));
+  }
+
+  async function moveBookmark(link, action, anchor) {
+    if (await gmGet(SORT_KEY, 'original') !== 'custom') return renderListModal();
+    const items = await customBookmarks(await loadBookmarks());
+    const from = items.findIndex(b => b.link === link);
+    if (from < 0) return renderListModal();
+    const [item] = items.splice(from, 1);
+    let to = from + (action === 'up' ? -1 : 1);
+    if (anchor) {
+      to = items.findIndex(b => b.link === anchor);
+      if (to < 0) return renderListModal();
+      if (action === 'after') to++;
+    }
+    if (to < 0 || to > items.length || to === from) return;
+    items.splice(to, 0, item);
+    await saveOrder(items);
+    await renderListModal(link, action);
+  }
+
+  let drag = null;
+  function cancelDrag() {
+    if (!drag) return;
+    const { row, target, grip, id, frame } = drag;
+    drag = null;
+    cancelAnimationFrame(frame);
+    delete row.dataset.moving;
+    if (target) delete target.dataset.drop;
+    if (grip.hasPointerCapture(id)) grip.releasePointerCapture(id);
+  }
+
+  function installDrag(list) {
+    function update() {
+      if (!drag) return;
+      const { row, y, x } = drag;
+      if (drag.target) delete drag.target.dataset.drop;
+      drag.target = null;
+      const box = list.getBoundingClientRect();
+      if (x < box.left || x > box.right || y < box.top || y > box.bottom) return;
+      const edge = Math.min(40, box.height / 4);
+      const speed = y < box.top + edge ? -10 : y > box.bottom - edge ? 10 : 0;
+      const previous = list.scrollTop;
+      if (speed) list.scrollTop += speed;
+      if (previous !== list.scrollTop) drag.frame = requestAnimationFrame(update);
+
+      // Locate the first card whose midpoint is below the pointer.
+      let low = 0, high = list.children.length;
+      while (low < high) {
+        const mid = (low + high) >> 1;
+        const rect = list.children[mid].getBoundingClientRect();
+        if (y < rect.top + rect.height / 2) high = mid;
+        else low = mid + 1;
+      }
+      const next = list.children[low] || null;
+      if (next === row || next === row.nextElementSibling) return;
+      drag.target = next || list.lastElementChild;
+      drag.target.dataset.drop = next ? 'before' : 'after';
+    }
+
+    list.addEventListener('pointerdown', e => {
+      const grip = e.target.closest('.tm-df-grip');
+      if (!grip || drag || e.button !== 0 || !e.isPrimary) return;
+      e.preventDefault();
+      grip.setPointerCapture(e.pointerId);
+      const row = grip.closest('li');
+      row.dataset.moving = 'true';
+      drag = { grip, row, id: e.pointerId, x: e.clientX, y: e.clientY };
+    });
+    list.addEventListener('pointermove', e => {
+      if (drag?.id !== e.pointerId) return;
+      drag.x = e.clientX;
+      drag.y = e.clientY;
+      cancelAnimationFrame(drag.frame);
+      drag.frame = requestAnimationFrame(update);
+    });
+    list.addEventListener('pointerup', e => {
+      if (drag?.id !== e.pointerId) return;
+      cancelAnimationFrame(drag.frame);
+      drag.x = e.clientX;
+      drag.y = e.clientY;
+      update();
+      const link = drag.row.dataset.link;
+      const anchor = drag.target?.dataset.link;
+      const action = drag.target?.dataset.drop;
+      cancelDrag();
+      if (anchor) queueList(() => moveBookmark(link, action, anchor));
+    });
+    for (const event of ['pointercancel', 'lostpointercapture']) {
+      list.addEventListener(event, e => {
+        if (drag?.id === e.pointerId) cancelDrag();
+      });
+    }
+    window.addEventListener('blur', cancelDrag);
+  }
+
   function ensureListModal() {
     if (document.getElementById(UI.listModalId)) return;
 
@@ -595,12 +797,22 @@
     closeBtn.title = 'Close';
     closeBtn.innerHTML = ICONS.close;
 
-    header.appendChild(title);
-    header.appendChild(closeBtn);
+    const sort = document.createElement('select');
+    sort.className = 'tm-df-sort';
+    sort.setAttribute('aria-label', 'Sort bookmarks');
+    for (const [value, label] of SORTS) sort.add(new Option(label, value));
+    sort.addEventListener('change', () => {
+      cancelDrag();
+      const mode = sort.value;
+      queueList(async () => {
+        await savePreference(SORT_KEY, mode);
+        await renderListModal();
+      });
+    });
+    header.append(title, sort, closeBtn);
 
     const list = document.createElement('ul');
     list.className = 'tm-df-list';
-    list.dataset.tmDfList = 'true';
 
     content.appendChild(header);
     content.appendChild(list);
@@ -614,32 +826,38 @@
 
     window.addEventListener('keydown', (e) => {
       const isOpen = modal.getAttribute('data-open') === 'true';
-      if (isOpen && e.key === 'Escape') closeListModal();
+      if (isOpen && e.key === 'Escape') {
+        if (drag) cancelDrag();
+        else closeListModal();
+      }
     });
 
-    list.addEventListener('click', async (e) => {
-      const btn = e.target && e.target.closest ? e.target.closest('button[data-action]') : null;
-      if (!btn) return;
-
-      const action = btn.getAttribute('data-action');
-      const index = Number(btn.getAttribute('data-index'));
-      if (!Number.isFinite(index)) return;
-
-      if (action === 'edit') await editNotes(index);
-      else if (action === 'delete') await deleteBookmark(index);
+    installDrag(list);
+    list.addEventListener('click', e => {
+      const btn = e.target.closest('button[data-action]');
+      if (!btn || drag) return;
+      const { action } = btn.dataset;
+      const { link } = btn.closest('li').dataset;
+      if (action === 'edit') queueList(() => editNotes(link));
+      else if (action === 'delete') queueList(() => deleteBookmark(link));
+      else queueList(() => moveBookmark(link, action));
     });
 
     document.body.appendChild(modal);
   }
 
-  async function renderListModal() {
+  async function renderListModal(focusLink, action) {
     ensureListModal();
     const modal = document.getElementById(UI.listModalId);
-    const list = modal.querySelector('ul[data-tm-df-list="true"]');
-
-    while (list.firstChild) list.removeChild(list.firstChild);
-
-    const bookmarks = await loadBookmarks();
+    const list = modal.querySelector('.tm-df-list');
+    const sort = modal.querySelector('.tm-df-sort');
+    const mode = await gmGet(SORT_KEY, 'original');
+    const bookmarks = await orderedBookmarks(await loadBookmarks(), mode);
+    cancelDrag();
+    const scroll = sort.value === mode ? list.scrollTop : 0;
+    sort.value = SORTS.has(mode) ? mode : 'original';
+    list.replaceChildren();
+    let focusTarget;
 
     if (!bookmarks.length) {
       const emptyLi = document.createElement('li');
@@ -652,6 +870,7 @@
     bookmarks.forEach((b, index) => {
       const li = document.createElement('li');
       li.className = 'tm-df-item';
+      li.dataset.link = b.link;
 
       const row = document.createElement('div');
       row.className = 'tm-df-row';
@@ -671,7 +890,6 @@
       editBtn.className = 'tm-df-action-btn';
       editBtn.setAttribute('data-variant', 'edit');
       editBtn.setAttribute('data-action', 'edit');
-      editBtn.setAttribute('data-index', String(index));
       editBtn.innerHTML = `${ICONS.pencil}<span>Edit</span>`;
 
       const delBtn = document.createElement('button');
@@ -679,9 +897,26 @@
       delBtn.className = 'tm-df-action-btn';
       delBtn.setAttribute('data-variant', 'delete');
       delBtn.setAttribute('data-action', 'delete');
-      delBtn.setAttribute('data-index', String(index));
       delBtn.innerHTML = `${ICONS.trash}<span>Delete</span>`;
 
+      if (mode === 'custom' && bookmarks.length > 1) {
+        const grip = document.createElement('span');
+        grip.className = 'tm-df-grip';
+        grip.textContent = '⠿';
+        grip.title = 'Drag to reorder';
+        row.appendChild(grip);
+        for (const dir of ['up', 'down']) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'tm-df-action-btn';
+          btn.dataset.action = dir;
+          btn.textContent = dir === 'up' ? '↑' : '↓';
+          btn.title = 'Move ' + b.userName + ' ' + dir;
+          btn.setAttribute('aria-label', btn.title);
+          btn.disabled = dir === 'up' ? index === 0 : index === bookmarks.length - 1;
+          actions.appendChild(btn);
+        }
+      }
       actions.appendChild(editBtn);
       actions.appendChild(delBtn);
 
@@ -699,17 +934,27 @@
       }
 
       list.appendChild(li);
+      if (focusLink === b.link) {
+        focusTarget = actions.querySelector('[data-action="' + action + '"]:enabled')
+          || actions.querySelector('button:enabled');
+      }
     });
+    list.scrollTop = scroll;
+    if (focusTarget && modal.dataset.open === 'true') {
+      focusTarget.focus({ preventScroll: true });
+      focusTarget.closest('li').scrollIntoView({ block: 'nearest' });
+    }
   }
 
   function openListModal() {
     ensureListModal();
     const modal = document.getElementById(UI.listModalId);
     modal.setAttribute('data-open', 'true');
-    renderListModal().catch(err => console.warn('[DiscreteFollow] renderListModal failed:', err));
+    queueList(renderListModal);
   }
 
   function closeListModal() {
+    cancelDrag();
     const modal = document.getElementById(UI.listModalId);
     if (!modal) return;
     modal.setAttribute('data-open', 'false');
@@ -815,7 +1060,6 @@
 
     modal.dataset.tmDfLink = '';
     modal.dataset.tmDfUser = '';
-    modal.dataset.tmDfMode = '';
 
     const notes = document.getElementById(UI.addNotesId);
     if (notes) notes.value = '';
@@ -862,7 +1106,6 @@
 
     modal.dataset.tmDfLink = link;
     modal.dataset.tmDfUser = userName;
-    modal.dataset.tmDfMode = isUpdate ? 'update' : 'add';
 
     const titleSpan = modal.querySelector('.tm-df-modal-title span:last-child');
     if (titleSpan) titleSpan.textContent = isUpdate ? 'Update bookmark' : 'Add bookmark';
@@ -907,14 +1150,19 @@
         }
 
         await saveBookmarks(bookmarks);
+        if (idx === -1) {
+          const previous = await customBookmarks(bookmarks.slice(0, -1));
+          await saveOrder([bookmarks[bookmarks.length - 1], ...previous]);
+        }
         closeAddModal();
 
         const listModal = document.getElementById(UI.listModalId);
         if (listModal && listModal.getAttribute('data-open') === 'true') {
-          await renderListModal();
+          queueList(renderListModal);
         }
       } catch (e) {
         console.warn('[DiscreteFollow] save failed:', e);
+        alert('Could not save the bookmark. Please try again.');
         okBtn.disabled = false;
         okBtn.dataset.tmDfSaving = '';
         okBtn.removeAttribute('aria-busy');
@@ -930,9 +1178,10 @@
   /******************************************************************
    * Bookmark operations used by list modal
    ******************************************************************/
-  async function editNotes(index) {
+  async function editNotes(link) {
     const bookmarks = await loadBookmarks();
-    if (!bookmarks[index]) return;
+    const index = bookmarks.findIndex(b => b.link === link);
+    if (index < 0) return renderListModal();
 
     const currentNotes = bookmarks[index].notes || '';
     const newNotes = prompt('Edit notes:', currentNotes);
@@ -940,18 +1189,20 @@
 
     bookmarks[index].notes = String(newNotes);
     await saveBookmarks(bookmarks);
-    await renderListModal();
+    await renderListModal(link, 'edit');
   }
 
-  async function deleteBookmark(index) {
+  async function deleteBookmark(link) {
     const bookmarks = await loadBookmarks();
-    if (!bookmarks[index]) return;
+    const index = bookmarks.findIndex(b => b.link === link);
+    if (index < 0) return renderListModal();
 
     const ok = confirm(`Delete bookmark for "${bookmarks[index].userName}"?`);
     if (!ok) return;
 
     bookmarks.splice(index, 1);
     await saveBookmarks(bookmarks);
+    await saveOrder(await customBookmarks(bookmarks));
     await renderListModal();
   }
 
@@ -1410,8 +1661,7 @@
 
     // If nothing urgent remains, end burst early.
     try {
-      const needs = computeNeedsCheap();
-      if (!needs.any) disconnectBurst();
+      if (!computeNeedsCheap()) disconnectBurst();
     } catch (_) {}
   });
 
@@ -1442,7 +1692,7 @@
       }
     }
 
-    return { needSidebar, needProfile, any: needSidebar || needProfile };
+    return needSidebar || needProfile;
   }
 
   function startBurst(reason) {
@@ -1473,8 +1723,7 @@
           return;
         }
 
-        const needs = computeNeedsCheap();
-        if (!needs.any) {
+        if (!computeNeedsCheap()) {
           disconnectBurst();
           return;
         }
