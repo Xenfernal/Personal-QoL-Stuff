@@ -1,12 +1,11 @@
 // ==UserScript==
 // @name         Mute/Block X followers automatically
 // @namespace    https://github.com/Xenfernal
-// @version      1.6
+// @version      1.7
 // @description  Mute/Block users automatically found on follower pages/lists with an exclude feature.
 // @author       Xen
 // @match        https://x.com/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=x.com
-// @run-at       document-idle
 // @grant        GM_addStyle
 // @grant        GM_setValue
 // @grant        GM_getValue
@@ -14,6 +13,7 @@
 // @homepageURL  https://github.com/Xenfernal/Personal-QoL-Stuff/tree/main/Userscripts
 // @downloadURL  https://github.com/Xenfernal/Personal-QoL-Stuff/raw/refs/heads/main/Userscripts/XMB.user.js
 // @updateURL    https://github.com/Xenfernal/Personal-QoL-Stuff/raw/refs/heads/main/Userscripts/XMB.user.js
+// @run-at       document-idle
 // @license      MIT
 // ==/UserScript==
 
@@ -21,6 +21,7 @@
     'use strict';
 
     const EXCLUDED_KEY = "excludedUsers";
+    const NATIVE_ACTION_SELECTOR = 'button[data-testid$="-follow"], button[data-testid$="-unfollow"], button[data-testid$="-unblock"]';
 
     const USERNAME_RE = /^[A-Za-z0-9_]{1,15}$/;
     const USERNAME_PATH_RE = /^\/[A-Za-z0-9_]{1,15}$/;
@@ -126,6 +127,14 @@
         position: absolute;
         right: 120px;
         z-index: 1;
+    }
+
+    .exclude-button-wrapper.exclude-button-aligned {
+        position: static;
+        align-self: center;
+        flex: none;
+        margin-inline-start: auto;
+        margin-inline-end: 22px;
     }
 
     .exclude-button-wrapper:hover {
@@ -588,19 +597,45 @@
         }
     };
 
+    function placeExcludeWrapper(row, wrapper) {
+        const cell = row.matches('[data-testid="UserCell"]') ? row : row.querySelector('[data-testid="UserCell"]');
+        const nativeAction = cell?.querySelector(NATIVE_ACTION_SELECTOR);
+        const actionContainer = nativeAction?.parentElement;
+        const header = actionContainer?.parentElement;
+
+        // Keep the two controls in the same flex row without moving X's control.
+        if (header && cell.contains(header) && actionContainer.firstElementChild === nativeAction) {
+            if (wrapper.nextElementSibling !== actionContainer) {
+                header.insertBefore(wrapper, actionContainer);
+            }
+            wrapper.classList.add('exclude-button-aligned');
+            return;
+        }
+
+        // Retain v1.6 placement for rows without a recognisable action container.
+        if (row.contains(wrapper) && !wrapper.classList.contains('exclude-button-aligned')) return;
+        wrapper.classList.remove('exclude-button-aligned');
+        const legacyHeader = row.querySelector('.css-175oi2r.r-1awozwy.r-18u37iz.r-1wtj0ep');
+        if (legacyHeader && legacyHeader.children.length >= 2) {
+            legacyHeader.insertBefore(wrapper, legacyHeader.children[1]);
+        } else {
+            row.appendChild(wrapper);
+        }
+    }
+
     const addExcludeButtons = () => {
         const rows = getFollowersRows();
 
         for (const user of rows) {
             const mapped = excludeWrapperByRow.get(user);
-            if (mapped && mapped.isConnected && user.contains(mapped)) continue;
-
-            if (!mapped) {
-                const existing = user.querySelector('.exclude-button-wrapper');
-                if (existing) {
-                    excludeWrapperByRow.set(user, existing);
-                    continue;
+            const existing = mapped && user.contains(mapped) ? mapped : user.querySelector('.exclude-button-wrapper');
+            if (existing) {
+                if (!existing.classList.contains('exclude-button-aligned') ||
+                    !existing.nextElementSibling?.firstElementChild?.matches(NATIVE_ACTION_SELECTOR)) {
+                    placeExcludeWrapper(user, existing);
                 }
+                excludeWrapperByRow.set(user, existing);
+                continue;
             }
 
             const profileUrl = extractProfileUrlFromRow(user);
@@ -648,12 +683,7 @@
 
             buttonWrapper.appendChild(button);
 
-            const targetElement = user.querySelector('.css-175oi2r.r-1awozwy.r-18u37iz.r-1wtj0ep');
-            if (targetElement && targetElement.children && targetElement.children.length >= 2) {
-                targetElement.insertBefore(buttonWrapper, targetElement.children[1]);
-            } else {
-                user.appendChild(buttonWrapper);
-            }
+            placeExcludeWrapper(user, buttonWrapper);
 
             excludeWrapperByRow.set(user, buttonWrapper);
         }
